@@ -13,6 +13,7 @@ import time
 ROOT = Path('/ssd/test/prefetch-cpu-hidden-20261102')
 WORK = Path('/workspace/results/prefetch-cpu-hidden-20261102')
 BINARY = Path('/ssd/test/prefetch-cpu/build/bin/llama-moe-m0')
+INPUT = None
 
 
 def write(path, value):
@@ -20,19 +21,26 @@ def write(path, value):
 
 
 def config(mode, name, correctness):
+    batch = 64 if mode.endswith('_b64') else 32
+    mode = mode.removesuffix('_b64')
     result = dict(
         model='/ssd/models/Qwen3-30B-A3B-GGUF/Qwen3-30B-A3B-BF16.gguf',
         pack='/ssd/test/ssd-pack-20261008/weights/Qwen3-30B-A3B-BF16.experts.gguf',
         output=str(ROOT/name),
-        input='/workspace/results/ac-prefetch-20261012/data/input-%d.json' % (4 if correctness else 32),
+        input=str(INPUT) if INPUT else '/workspace/results/ac-prefetch-20261012/data/input-%d.json' % (4 if correctness else 32),
         baseline='async', action='replay', cache_mib=8192, history_reserve_mib=64,
-        workers=4, batch=32, threads=4, gpu_layers=99, gpu_experts=True,
+        workers=4, batch=batch, threads=4, gpu_layers=99, gpu_experts=True,
         diagnostic=False, verify_weights=False, save_logits=correctness, ssd_stats=True,
         zero_copy=True, prefetch=mode, prefetch_count=2, prefetch_distance=4,
         prefill_prefetch_count=16, prefill_prefetch_slots=64, cpu_decode_prefetch_slots=4,
         cpu_decode_temporal_weight=1.0, cpu_async=True, history_bank='', b_adapter='', b_margin=0.25)
     if mode == 'cpu_sync':
         result.update(prefetch='cpu', cpu_async=False)
+    if mode in ('cpu_early', 'cpu_handoff', 'cpu_joint'):
+        result.update(prefetch='cpu', cpu_prefill_early_poll=mode != 'cpu_handoff',
+                      cpu_handoff_layers=8 if mode != 'cpu_early' else 0)
+    if mode in ('cpu_handoff32', 'cpu_joint32'):
+        result.update(prefetch='cpu', cpu_prefill_early_poll=mode == 'cpu_joint32', cpu_handoff_layers=32)
     if mode == 'cpu_history':
         result.update(prefill_prefetch_count=8, prefill_prefetch_slots=32)
     if mode == 'none':
@@ -71,11 +79,15 @@ def summarize(rows):
     ttft = [r['ttft_ms'] for r in rows]
     intervals = [t for r in rows for t in r['token_ms']]
     seconds = sum(r['wall_ms'] for r in rows)/1000
+    early = [t for r in rows for t in r['token_ms'][:8]]
     return dict(requests=len(rows), ttft_mean_ms=sum(ttft)/len(ttft), ttft_p99_ms=percentile(ttft, .99),
         prefill_tok_s=sum(r['prompt_tokens'] for r in rows)/(sum(r['prefill_ms'] for r in rows)/1000),
         decode_tpot_ms=sum(intervals)/len(intervals), decode_p99_ms=percentile(intervals, .99),
         decode_tok_s=len(intervals)/(sum(intervals)/1000),
-        output_tok_s=sum(r['generated_tokens'] for r in rows)/seconds)
+        output_tok_s=sum(r['generated_tokens'] for r in rows)/seconds,
+        first_decode_mean_ms=sum(r['token_ms'][0] for r in rows)/len(rows),
+        first8_decode_mean_ms=sum(early)/len(early),
+        peak_process_rss_kib=max(r['peak_process_rss_kib'] for r in rows))
 
 
 def report():
@@ -89,7 +101,7 @@ def report():
         stats = {}
         for line in (ROOT/(name+'.log')).read_text().splitlines():
             prefix = line.split(':', 1)[0]
-            if prefix not in ('ssd_moe_cache', 'moe_prefetch', 'moe_prefetch_prefill', 'moe_prefetch_cpu'):
+            if prefix not in ('ssd_moe_cache', 'moe_prefetch', 'moe_prefetch_prefill', 'moe_prefetch_cpu', 'moe_prefetch_phase'):
                 continue
             target = stats.setdefault(prefix, {})
             for key, value in re.findall(r'(\w+)=([0-9.]+)', line):
@@ -99,23 +111,25 @@ def report():
                     target[key] = target.get(key, 0) + float(value)
         cache = stats['ssd_moe_cache']
         cache['hit_rate'] = 100 * cache['hits'] / (cache['hits'] + cache['misses'])
-        results[name] = dict(status=status, metrics=summarize(rows), counters=stats, requests=rows)
+        results[name] = dict(status=status, config=json.loads((WORK/(name+'.json')).read_text()),
+                             metrics=summarize(rows), counters=stats, requests=rows)
     checks = {}
     token_checks = {}
-    timing_baseline = next((v for k, v in results.items() if k.startswith('timing-none-')), None)
-    if timing_baseline:
-        reference = {r['id']: r['greedy_tokens'] for r in timing_baseline['requests']}
-        for name, data in results.items():
-            if not data['status']['correctness']:
-                token_checks[name] = {r['id']: r['greedy_tokens'] == reference[r['id']]
-                                     for r in data['requests']}
-    baseline = ROOT/'correctness-none'
-    if baseline.exists():
-        for name, data in results.items():
-            if not data['status']['correctness']:
-                continue
-            checks[name] = {p.parent.name: digest(p) == digest(ROOT/name/p.parent.name/'logits.f32')
-                for p in baseline.glob('*/logits.f32')}
+    # Compare identical batch sizes: changing GEMM shapes can change floating-point results.
+    for name, data in results.items():
+        batch = data['config']['batch']
+        if data['status']['correctness']:
+            baseline = next((ROOT/k for k,v in results.items() if v['status']['correctness']
+                             and v['config']['batch'] == batch and v['config']['prefetch'] == 'none'), None)
+            if baseline:
+                checks[name] = {p.parent.name: digest(p) == digest(ROOT/name/p.parent.name/'logits.f32')
+                               for p in baseline.glob('*/logits.f32')}
+        else:
+            candidates = [v for v in results.values() if not v['status']['correctness']
+                          and v['config']['batch'] == batch and v['status']['mode'].removesuffix('_b64') in ('none', 'cpu')]
+            if candidates:
+                reference = {r['id']: r['greedy_tokens'] for r in candidates[0]['requests']}
+                token_checks[name] = {r['id']: r['greedy_tokens'] == reference[r['id']] for r in data['requests']}
     invariants = {}
     for name, data in results.items():
         counters = data['counters']
@@ -123,17 +137,38 @@ def report():
         check = dict(zero_copy_active=cache['zero_copy_binds'] > 0,
                      no_payload_copy=cache['backend_copy'] == 0,
                      no_zero_copy_fallback=cache['zero_copy_fallbacks'] == 0)
-        if data['status']['mode'] in ('cpu', 'cpu_sync'):
-            cfg = json.loads((WORK/(name+'.json')).read_text())
+        cfg = data['config']
+        if cfg['prefetch'] == 'cpu':
             expected_jobs = sum((48-cfg['prefetch_distance']) *
                 ((math.ceil(r['prompt_tokens']/cfg['batch']) if cfg['prefill_prefetch_count'] else 0) +
                  (r['generated_tokens']-1 if cfg['prefetch_count'] else 0)) for r in data['requests'])
             check['one_prediction_per_layer'] = counters['moe_prefetch_cpu']['jobs'] == expected_jobs
             check['no_pending_jobs'] = counters['moe_prefetch_cpu']['pending'] == 0
+            if cfg.get('cpu_handoff_layers', 0):
+                phase = counters['moe_prefetch_phase']
+                check['bounded_handoff'] = phase['handoff_pinned'] == len(data['requests']) * cfg['cpu_handoff_layers'] * 8
+                check['handoff_released'] = phase['handoff_remaining'] == 0 and phase['handoff_pinned'] == phase['handoff_hits'] + phase['handoff_unused']
         invariants[name] = check
-    output = dict(runs=results, logits_identical=checks, timing_tokens_identical=token_checks,
+    pooled = {}
+    for data in results.values():
+        if not data['status']['correctness']:
+            pooled.setdefault(data['status']['mode'], []).extend(data['requests'])
+    cross_batch = {}
+    reference_run = next((v for v in results.values() if not v['status']['correctness']
+                          and v['status']['mode'] == 'cpu'), None)
+    if reference_run:
+        reference = {r['id']: r['greedy_tokens'] for r in reference_run['requests']}
+        for name, data in results.items():
+            if data['status']['correctness'] or data['config']['batch'] == reference_run['config']['batch']:
+                continue
+            cross_batch[name] = {r['id']: [dict(step=i, reference=a, actual=b)
+                for i,(a,b) in enumerate(zip(reference[r['id']], r['greedy_tokens'])) if a != b]
+                for r in data['requests']}
+    output = dict(runs=results, pooled_metrics={mode: summarize(rows) for mode, rows in pooled.items()},
+        logits_identical=checks, timing_tokens_identical=token_checks,
+        cross_batch_token_differences=cross_batch,
         invariants=invariants,
-        limitations=['Four independent requests; exploratory results, TTFT P99 is sample maximum.',
+        limitations=['Small fixed request set; repeated runs are not independent workloads. TTFT P99 is exploratory.',
                      'Correctness and performance are separate. No global page-cache drop.',
                      'All runs use P2 zero-copy, 8128 MiB expert cache and 64 MiB predictor reserve.'])
     write(WORK/'report.json', output)
@@ -148,8 +183,14 @@ if __name__ == '__main__':
     parser.add_argument('phase', choices=['correctness', 'timing', 'report'])
     parser.add_argument('--modes', nargs='+', default=['none', 'bguf', 'cpu'])
     parser.add_argument('--rounds', type=int, default=3)
+    parser.add_argument('--start-round', type=int, default=0)
     parser.add_argument('--series', default='')
+    parser.add_argument('--root', type=Path, default=ROOT)
+    parser.add_argument('--work', type=Path, default=WORK)
+    parser.add_argument('--input', type=Path)
     args = parser.parse_args()
+    ROOT, WORK = args.root, args.work
+    INPUT = args.input
     if args.series:
         ROOT /= args.series
         WORK /= args.series
@@ -160,7 +201,7 @@ if __name__ == '__main__':
             run(mode, 'correctness-'+mode, True)
     elif args.phase == 'timing':
         rng = random.Random(20261102)
-        for round_id in range(args.rounds):
+        for round_id in range(args.start_round, args.start_round + args.rounds):
             order = list(args.modes)
             rng.shuffle(order)
             for mode in order:

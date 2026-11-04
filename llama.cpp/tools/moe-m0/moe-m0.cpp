@@ -65,6 +65,7 @@ static void quiet_log(enum ggml_log_level level, const char * text, void *) {
             std::string(text).find("ssd_moe_cache: final_evals=") == 0 ||
             std::string(text).find("moe_prefetch:") == 0 ||
             std::string(text).find("moe_prefetch_cpu:") == 0 ||
+            std::string(text).find("moe_prefetch_phase:") == 0 ||
             std::string(text).find("moe_prefetch_prefill:") == 0) { fputs(text, stderr); }
 }
 
@@ -131,6 +132,8 @@ static int run(const json & config) {
     setenv("GGML_MOE_CPU_DECODE_PREFETCH_SLOTS", cpu_decode_slots.c_str(), 1);
     setenv("GGML_MOE_CPU_DECODE_TEMPORAL_WEIGHT", cpu_decode_temporal_weight.c_str(), 1);
     env_flag("GGML_MOE_CPU_ASYNC", config.value("cpu_async", true));
+    env_flag("GGML_MOE_CPU_PREFILL_EARLY_POLL", config.value("cpu_prefill_early_poll", false));
+    setenv("GGML_MOE_CPU_HANDOFF_LAYERS", std::to_string(config.value("cpu_handoff_layers", 0)).c_str(), 1);
     setenv("GGML_MOE_B_ADAPTER", config.value("b_adapter", "").c_str(), 1);
     setenv("GGML_MOE_B_MARGIN", std::to_string(config.value("b_margin", prefetch == "cpu" ? 0.25 : 0.0)).c_str(), 1);
 
@@ -230,6 +233,7 @@ static int run(const json & config) {
         auto decode = [&](llama_token * tokens, int count, int position) {
             capture.step = position >= int(prompt.size()) ? position - int(prompt.size()) : position - int(prompt.size()) - 1;
             ggml_backend_moe_prefetch_step(capture.step);
+            ggml_backend_moe_prefetch_final_prefill(position < int(prompt.size()) && position + count == int(prompt.size()));
             ggml_backend_moe_trace_step(eval++, position, count);
             const auto start = clock_type::now();
             if (llama_decode(ctx.get(), llama_batch_get_one(tokens, count)) != 0) { throw std::runtime_error("decode failed"); }
@@ -279,6 +283,8 @@ static int run(const json & config) {
             {"cpu_decode_prefetch_slots", std::stoi(cpu_decode_slots)},
             {"cpu_decode_temporal_weight", std::stod(cpu_decode_temporal_weight)},
             {"cpu_async", config.value("cpu_async", true)},
+            {"cpu_prefill_early_poll", config.value("cpu_prefill_early_poll", false)},
+            {"cpu_handoff_layers", config.value("cpu_handoff_layers", 0)},
             {"zero_copy", getenv("GGML_MOE_ZERO_COPY") && atoi(getenv("GGML_MOE_ZERO_COPY")) == 1},
             {"history_reserve_mib", reserve_mib}, {"expert_cache_mib", cache_mib - reserve_mib},
             {"ssd_pack", ssd_pack},

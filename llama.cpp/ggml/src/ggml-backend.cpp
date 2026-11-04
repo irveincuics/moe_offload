@@ -43,7 +43,12 @@
 #include "ggml-moe-history.h"
 
 static int64_t moe_prefetch_decode_step = -1;
-void ggml_backend_moe_prefetch_step(int64_t decode_step) { moe_prefetch_decode_step = decode_step; }
+static bool moe_prefetch_final_prefill = false;
+void ggml_backend_moe_prefetch_step(int64_t decode_step) {
+    moe_prefetch_decode_step = decode_step;
+    moe_prefetch_final_prefill = false;
+}
+void ggml_backend_moe_prefetch_final_prefill(bool final_chunk) { moe_prefetch_final_prefill = final_chunk; }
 
 #if defined(__linux__)
 #include <errno.h>
@@ -1015,6 +1020,7 @@ public:
         bool                     demanded = false;
         int64_t                  target_step = -1;
         int                      target_layer = -1;
+        int                      handoff_layer = -1;
     };
 
     struct slice {
@@ -1070,6 +1076,8 @@ public:
         }
         if (prefetch_mode == "cpu") {
             cpu_async = atoi(getenv("GGML_MOE_CPU_ASYNC")) != 0;
+            if (const char * v = getenv("GGML_MOE_CPU_PREFILL_EARLY_POLL")) { cpu_prefill_early_poll = atoi(v) != 0; }
+            if (const char * v = getenv("GGML_MOE_CPU_HANDOFF_LAYERS")) { cpu_handoff_layers = atoi(v); }
             cpu_predict_workers.reset(new ggml_ssd_worker_pool(1));
         }
         if (prefetch_mode == "cpu_history") {
@@ -1100,6 +1108,9 @@ public:
                         " pending=%zu router_bytes=%zu router_load_us=%" PRIu64 " snapshot_us=%" PRIu64
                         " compute_us=%" PRIu64 "\n", cpu_async, cpu_jobs, cpu_expired,
                         cpu_pending.size(), cpu_router_bytes, cpu_router_load_us, cpu_snapshot_us, cpu_compute_us.load());
+                GGML_LOG_INFO("moe_prefetch_phase: early_issued=%" PRIu64 " handoff_pinned=%" PRIu64
+                        " handoff_hits=%" PRIu64 " handoff_unused=%" PRIu64 " handoff_remaining=%zu\n",
+                        cpu_early_issued, handoff_pinned, handoff_hits, handoff_unused, handoff_remaining);
             }
             report(true);
             GGML_LOG_INFO("moe_prefetch: mode=%s demand=%" PRIu64 " miss=%" PRIu64 " natural=%" PRIu64
@@ -1111,11 +1122,11 @@ public:
             GGML_LOG_INFO("moe_prefetch_prefill: mode=%s demand=%" PRIu64 " miss=%" PRIu64 " natural=%" PRIu64
                     " issued=%" PRIu64 " ready=%" PRIu64 " late=%" PRIu64 " unused=%" PRIu64
                     " skipped=%" PRIu64 " bytes=%" PRIu64 " predict_us=%" PRIu64
-                    " score_sync_us=%" PRIu64 " score_events=%" PRIu64 "\n",
+                    " score_sync_us=%" PRIu64 " score_events=%" PRIu64 " wait_us=%" PRIu64 "\n",
                     prefetch_mode.c_str(), pf_prefill_demand, pf_prefill_miss, pf_prefill_natural,
                     pf_prefill_issued, pf_prefill_ready, pf_prefill_late, pf_prefill_unused,
                     pf_prefill_skipped, pf_prefill_bytes, pf_prefill_predict_us,
-                    pf_prefill_score_sync_us, pf_prefill_score_events);
+                    pf_prefill_score_sync_us, pf_prefill_score_events, pf_prefill_wait_us);
         }
     }
 
@@ -1172,6 +1183,18 @@ public:
         int layer = -1;
         sscanf(tensor->name, "blk.%d.", &layer);
         if (!speculative && packed && prefetch_mode == "cpu") { poll_cpu_predictions(layer, backend); }
+        if (!speculative && packed && moe_prefetch_decode_step >= 0 && handoff_remaining) {
+            // Release at the first Decode deadline. Current demand is protected by requested below.
+            for (auto & value : entries) {
+                auto & item = *value.second;
+                if (item.handoff_layer < 0 || (moe_prefetch_decode_step == 0 && item.handoff_layer > layer)) { continue; }
+                const bool used = moe_prefetch_decode_step == 0 && item.handoff_layer == layer &&
+                    std::find(expert_ids.begin(), expert_ids.end(), value.first.expert) != expert_ids.end();
+                if (used) { ++handoff_hits; } else { ++handoff_unused; }
+                item.handoff_layer = -1;
+                --handoff_remaining;
+            }
+        }
         const bool track_prefill = (prefetch_mode == "bguf" || prefetch_mode == "cpu" || prefetch_mode == "cpu_history") && moe_prefetch_decode_step < 0;
         if (!speculative && packed && (moe_prefetch_decode_step >= 0 || track_prefill) &&
                 (last_demand_step != moe_prefetch_decode_step || last_demand_layer != layer)) {
@@ -1234,7 +1257,7 @@ public:
             while (missing_bytes > capacity - resident_bytes) {
                 auto victim = entries.end();
                 for (auto it = entries.begin(); it != entries.end(); ++it) {
-                    if (requested.count(it->first) != 0 || (speculative && (it->second->copy_backend ||
+                    if (it->second->handoff_layer >= 0 || requested.count(it->first) != 0 || (speculative && (it->second->copy_backend ||
                             (it->second->prefetched && !it->second->demanded))) ||
                             it->second->ready.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
                         continue;
@@ -1363,6 +1386,31 @@ public:
 
     void prefetch_after_demand(const ggml_tensor * tensor, const std::vector<int32_t> & ids,
             const std::vector<int32_t> & token_ids, int64_t n_tokens, int64_t top_k, ggml_backend_t backend) {
+        if (prefetch_mode == "cpu") {
+            if (!is_packed(tensor)) { return; }
+            int layer = -1;
+            sscanf(tensor->name, "blk.%d.", &layer);
+            if (moe_prefetch_final_prefill && layer < cpu_handoff_layers &&
+                    (last_predict_step != moe_prefetch_decode_step || last_predict_layer != layer)) {
+                // The last prompt token supplies a causal hint for the first Decode token.
+                // Keep only these already loaded experts, within the existing cache budget.
+                const auto * group = sources_by_name.at(tensor->name).group;
+                for (int64_t k = 0; k < top_k; ++k) {
+                    auto & item = *entries.at({group, token_ids[(n_tokens - 1) * top_k + k]});
+                    item.handoff_layer = layer;
+                    ++handoff_pinned;
+                    ++handoff_remaining;
+                }
+                last_predict_step = moe_prefetch_decode_step;
+                last_predict_layer = layer;
+            }
+            if (moe_prefetch_decode_step < 0 && cpu_prefill_early_poll) {
+                const auto issued = pf_prefill_issued;
+                poll_cpu_predictions(layer, backend);
+                cpu_early_issued += pf_prefill_issued - issued;
+            }
+            return;
+        }
         if (prefetch_mode == "cpu_history") {
             if (!is_packed(tensor)) { return; }
             int layer = -1;
@@ -1697,6 +1745,8 @@ public:
         const bool ok = item->ready.get();
         if (moe_prefetch_decode_step >= 0) {
             pf_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count();
+        } else {
+            pf_prefill_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count();
         }
         return ok;
     }
@@ -1796,6 +1846,10 @@ private:
         std::shared_future<bool> done;
     };
     bool cpu_async = true;
+    bool cpu_prefill_early_poll = false;
+    int cpu_handoff_layers = 0;
+    uint64_t cpu_early_issued = 0, handoff_pinned = 0, handoff_hits = 0, handoff_unused = 0;
+    size_t handoff_remaining = 0;
     std::unordered_map<int, std::vector<float>> cpu_routers;
     std::deque<std::shared_ptr<cpu_prediction>> cpu_pending;
     size_t cpu_router_bytes = 0;
@@ -1807,7 +1861,7 @@ private:
     uint64_t pf_prefill_demand = 0, pf_prefill_miss = 0, pf_prefill_natural = 0;
     uint64_t pf_prefill_issued = 0, pf_prefill_ready = 0, pf_prefill_late = 0, pf_prefill_unused = 0;
     uint64_t pf_prefill_skipped = 0, pf_prefill_bytes = 0, pf_prefill_predict_us = 0;
-    uint64_t pf_prefill_score_sync_us = 0, pf_prefill_score_events = 0;
+    uint64_t pf_prefill_score_sync_us = 0, pf_prefill_score_events = 0, pf_prefill_wait_us = 0;
     std::unordered_map<std::string, std::shared_ptr<ggml_ssd_source_file>> files;
     std::unordered_map<const ggml_tensor *, source> sources;
     std::unordered_map<std::string, source> sources_by_name;

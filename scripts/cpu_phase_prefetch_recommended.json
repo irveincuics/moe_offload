@@ -2,7 +2,7 @@
   "model": "/ssd/models/Qwen3-30B-A3B-GGUF/Qwen3-30B-A3B-BF16.gguf",
   "pack": "/ssd/test/ssd-pack-20261008/weights/Qwen3-30B-A3B-BF16.experts.gguf",
   "output": "/ssd/test/prefetch-cpu-phase-20261103/recommended-run",
-  "input": "/workspace/results/ac-prefetch-20261012/data/input-32.json",
+  "input": "/ssd/datasets/frozen/ac-prefetch-20261012/input-32.json",
   "baseline": "async",
   "action": "replay",
   "cache_mib": 8192,

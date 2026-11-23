@@ -9,14 +9,16 @@
 - 区分已验证结果、探索性结果、负结果和尚未提交的实验；
 - 给出复现实验时应使用的分支及证据位置。
 
-最后更新：**2026-11-03**。
+最后更新：**2026-11-23**。
 
 ## 当前推荐版本
 
 - 稳定开发入口：`dev@5e8dc72`。
 - 基础 SSD 卸载与零复制基线：`ssd_off@e8f3c34`。
 - 当前已提交的预取组合：`dev` / `prefetch_1028`，包含有界 BGu 预取和 BGuF Prefill 预取。
-- CPU 隐藏状态预取已提交到 `prefetch_cpu@7bc267b`，并已快进合入和推送到远程 `dev@7bc267b`；`prefetch_cpu` 分支本身尚未推送。
+- CPU 隐藏状态预取基线已进入远程 `dev`；`prefetch_cpu` 在此基础上继续维护 Prefill 和缓存策略。
+- CPU 预取 Phase 2 在 `prefetch_phase2_1118` 完成，本次合入 `prefetch_cpu`；推荐组合为 Prefill 4 路低优先级读、循环 next-use 淘汰和 48 层缓存交接。
+- 实验性 SSD KV cache 文件映射保存在 `kv_off@e777cf2`，已通过 CPU 构建，尚未完成真实 GPU 性能验证。
 - 顶层 `ssd_off` 工作树正在移除 M0 专用测试工具；该清理尚未提交，远程 `ssd_off` 仍包含 M0。
 
 状态含义：
@@ -37,6 +39,7 @@
 | --- | --- | --- | --- | --- |
 | `main` | `cb5e030` | 初始工程与上游 `llama.cpp` 快照 | 未包含 SSD MoE 优化，作为仓库起点 | 基线 |
 | `ssd_off` | `e8f3c34` | mmap 按需专家、有界 SSD cache、异步需求读取、整专家打包、GB10 地址表零复制 | P1 平均 TPOT 降低 29.39%；P2 相对 P1 平均 TPOT 再降低 17.36%，专家 payload backend copy 降为 0。当前本地另有未提交的 M0 清理 | 已验证 |
+| `kv_off` | `e777cf2` | Qwen3 MoE KV cache 的 Linux 临时 mmap 文件实验 | CPU 构建通过；未验证真实 GPU 正确性和性能，尚未推送 | 功能通过 |
 | `ssd_off_m0` | `e8f3c34` | 保留 M0 路径、数值和生命周期观测工具的冻结分支 | 用于诊断和验收，不把同步 trace 结果作为性能结论 | 功能通过 |
 | `test/ssd-prefetch-a-20261012` | `e8f3c34` | 历史层间 A 预取实验工作树 | A 平均 TPOT 232.49 ms/token，对照 none 为 231.42，未获得净收益 | 探索性 |
 | `test/ssd-prefetch-c-20261012` | `e8f3c34` | 层内 C 预取实验工作树 | C 平均 TPOT 242.98 ms/token，较 none 退化约 5% | 否决 |
@@ -46,7 +49,9 @@
 | `test/ssd-prefetch-cache-20261014` | `e8f3c34` | BGu 上的 SLRU 缓存替换实验 | 相对 LRU 的吞吐、TPOT、P99 增量区间均跨 0；保留预取感知 LRU | 否决 |
 | `prefetch_prifill1029` | `0301290` | BGuF：Decode BGu 加批量聚合的 Prefill 路由预测 | 相对 none，TTFT 均值降低 3.62%、P99 降低 6.83%，但 Decode 吞吐降低 8.92%，端到端生成吞吐降低 3.12%；仅完成单轮探索 | 探索性 |
 | `prefetch_1028` | `5e8dc72` | 合并有界 BGu 与 BGuF Prefill 预取 | 本地比远程 `origin/prefetch_1028` 领先 2 个提交；作为已提交预取组合来源 | 功能通过 |
-| `prefetch_cpu` | `7bc267b` | 用独立 CPU 线程执行与 GPU 方案同公式的隐藏状态 router 投影 | 三轮探索中，相对 none：TTFT 降低 6.76%、Decode TPOT 降低 9.10%、端到端生成吞吐提高 8.27%；正确性一致。分支本身尚未推送，但提交已进入远程 `dev` | 探索性 |
+| `prefetch_cpu` | `344644a + Phase 2` | CPU 隐藏状态预取、Prefill 4 路 I/O、循环 next-use 淘汰和 48 层交接 | 短请求三轮 TTFT -7.85%，22 条扩展回放单轮 TTFT -8.94%；正确性 logits 逐元素一致 | 探索性推荐 |
+| `prefetch_1117` | `344644a` | CPU Prefill 后续实验工作树 | 当前有未提交改动，未进入远程 | 设计中 |
+| `prefetch_phase2_1118` | `344644a + Phase 2` | 隔离开发并验证 Phase 2 缓存和 I/O 策略 | 最终最小实现本次并入 `prefetch_cpu`，扩展数据集仍需多轮确认 | 探索性 |
 | `dev` | `7bc267b` | 当前最佳远程开发分支，包含有界预取、BGuF Prefill 预取和 CPU 隐藏状态预取 | 已与 `origin/dev` 同步；CPU 预取正确性和三轮探索结果已记录 | 推荐开发分支 |
 
 注意：多个 `test/*` 分支的实验代码保存在独立工作树中，分支指针仍可能停在共同基线。表中的实验结论来自冻结结果，不代表对应提交已经完整包含工作树代码。
@@ -159,6 +164,15 @@
 
 CPU 相对无预取：TTFT 降低 6.76%、Decode TPOT 降低 9.10%、Decode 吞吐提高 10.01%、端到端生成吞吐提高 8.27%。CPU 相对 GPU 的 TTFT 增加 0.76%，Decode TPOT 降低 3.60%。该结果只覆盖四类短请求和固定 8 GiB 预算，尚未验证长上下文、多缓存容量或并发服务。
 
+### 2026-11-18 至 2026-11-19：CPU 预取 Phase 2
+
+- 分支：`prefetch_phase2_1118`，基于 `prefetch_cpu@344644a`；最终实现本次并入 `prefetch_cpu`。
+- Prefill 允许 4 个低优先级预取读并发执行，Decode 恢复单路，需求读始终优先。
+- Prefill 使用基于 48 层循环距离的 next-use 淘汰，并将最后 prompt token 全 48 层的已驻留专家交接给首轮 Decode；不额外读取权重。
+- 4 条短请求三轮中，TTFT 降低 7.85%、Prefill 吞吐提高 8.52%、SSD 读取减少 6.28%、输出吞吐提高 4.49%；Decode TPOT 基本持平。
+- 22 条扩展回放单轮中，TTFT 降低 8.94%、Prefill 吞吐提高 9.82%、SSD 读取减少 8.60%、输出吞吐提高 7.65%。扩展数据每模式只运行一轮，尚不是服务级结论。
+- 最终最小实现的 4 条请求 FP32 logits 与无预取基线逐元素一致，零复制生效，无 payload copy 或 fallback。
+
 ## 正确性和性能口径
 
 所有后续优化至少应记录：
@@ -203,6 +217,7 @@ CPU 相对无预取：TTFT 降低 6.76%、Decode TPOT 降低 9.10%、Decode 吞�
 ## 详细文档
 
 - [SSD MoE 持续优化总记录](docs/ssd-moe-optimization-log.zh.md)
+- [CPU 预取 Phase 2 结果](docs/cpu-prefetch-phase2-results-20261119.zh.md)
 - [整专家打包验证报告](docs/ssd-pack-validation-20261008.zh.md)
 - [预取策略选择与实验协议](docs/gb10-moe-prefetch-options-20261012.zh.md)
 - [后续研究设计](docs/gb10-moe-research-design-20261102.zh.md)

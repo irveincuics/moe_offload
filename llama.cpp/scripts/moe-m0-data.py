@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import urllib.parse
 
-ROOT = Path("/ssd/test/m0")
+ROOT = Path("/ssd/datasets")
 SOURCES = {
     "qa": ("rajpurkar/squad", "plain_text", "validation"),
     "code": ("google-research-datasets/mbpp", "sanitized", "test"),
@@ -95,7 +95,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--name", default="public-v1")
     parser.add_argument("--seed", type=int, default=20260928)
-    parser.add_argument("--endpoint", choices=("https://huggingface.co", "https://hf-mirror.com"), default="https://huggingface.co")
+    parser.add_argument("--endpoint", choices=("https://hf-mirror.com",), default="https://hf-mirror.com")
     parser.add_argument("--resume", action="store_true", help="resume an incomplete snapshot using saved repository metadata")
     parser.add_argument("--dev-per-domain", type=int, default=3)
     parser.add_argument("--confirm-per-domain", type=int, default=12)
@@ -107,7 +107,7 @@ def main():
     # Keep dependency caches in the experiment tree too.
     os.environ["XDG_CACHE_HOME"] = str(ROOT / "cache")
     import pyarrow.parquet as pq
-    destination = ROOT / "datasets" / args.name
+    destination = ROOT / "raw" / args.name
     destination.mkdir(parents=True, exist_ok=args.resume)
     if (destination / "manifest.json").exists():
         raise RuntimeError("snapshot already complete; refusing to overwrite")

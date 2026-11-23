@@ -7,7 +7,7 @@ The launcher uses `docker exec`, never `docker run`, `docker start`, or an image
 It runs as the host user's UID/GID to avoid root-owned result directories.
 
 - Source: `/workspace/llama.cpp`, mounted from `/home/cuichengshang/moe_offload/llama.cpp`.
-- All datasets, logs, binaries and results: `/ssd/test/m0`, mounted from `/home/cuichengshang/moe_ssd/test/m0`.
+- Datasets: `/ssd/datasets`, mounted from `/home/cuichengshang/moe_ssd/datasets`. Logs, binaries and results remain under `/ssd/test/m0`.
 - Existing image: `moe-llama-dev:cuda12.9`. GB10 build target: `121` (CMake resolves this to `121a`).
 - The old host-side build logs are retained for provenance, not used as Docker experimental results.
 - No global cache dropping, service stopping, model rewriting, or GGUF expert packing.
@@ -55,15 +55,15 @@ bash scripts/run-moe-m0-docker.sh env-check
 bash scripts/run-moe-m0-docker.sh setup
 bash scripts/run-moe-m0-docker.sh build
 bash scripts/run-moe-m0-docker.sh self-test
-bash scripts/run-moe-m0-docker.sh data --name public-v1
+bash scripts/run-moe-m0-docker.sh data --name public-mirror-v5
 ```
 
 `setup` only supplies missing Python libraries under `/ssd/test/m0/python`. It does not create another container, virtual environment, or install into system Python. Dependencies are NumPy/PyArrow for Parquet and logits, plus PyYAML required by the existing GGUF package for the optional small fixture.
 
-If the official site is unreachable, use an explicitly named new snapshot:
+Dataset downloads use the domestic Hugging Face mirror and are stored under `/ssd/datasets/raw`:
 
 ```bash
-bash scripts/run-moe-m0-docker.sh data --name public-mirror-v1 --endpoint https://hf-mirror.com
+bash scripts/run-moe-m0-docker.sh data --name public-mirror-v5 --endpoint https://hf-mirror.com
 ```
 
 Output directories are not overwritten. Choose a new name after a partial failed download/run; failed artifacts are retained. Use the dataset path that actually completed.
@@ -72,7 +72,7 @@ First run a small **real-model** experiment when enough shared UMA memory is ava
 
 ```bash
 bash scripts/run-moe-m0-docker.sh run --experiment m0-smoke --phase freeze \
-  --dataset /ssd/test/m0/datasets/public-v1/dev.json --limit 1 --n-predict 4
+  --dataset /ssd/datasets/raw/public-mirror-v5/dev.json --limit 1 --n-predict 4
 bash scripts/run-moe-m0-docker.sh run --experiment m0-smoke --phase diagnostic
 bash scripts/run-moe-m0-docker.sh run --experiment m0-smoke --phase correctness
 ```
@@ -83,7 +83,7 @@ For the 12-request development protocol:
 
 ```bash
 bash scripts/run-moe-m0-docker.sh run --experiment m0-dev-8g --phase freeze \
-  --dataset /ssd/test/m0/datasets/public-v1/dev.json --cache-mib 8192 --n-predict 128
+  --dataset /ssd/datasets/raw/public-mirror-v5/dev.json --cache-mib 8192 --n-predict 128
 bash scripts/run-moe-m0-docker.sh run --experiment m0-dev-8g --phase diagnostic
 bash scripts/run-moe-m0-docker.sh run --experiment m0-dev-8g --phase correctness
 bash scripts/run-moe-m0-docker.sh run --experiment m0-dev-8g --phase timing --repetitions 3
@@ -100,7 +100,7 @@ For a low-memory **functional fixture only**:
 bash scripts/run-moe-m0-docker.sh fixture
 bash scripts/run-moe-m0-docker.sh run --experiment fixture-smoke --phase freeze \
   --model /ssd/test/m0/fixture/random-qwen3moe.gguf \
-  --dataset /ssd/test/m0/datasets/public-v1/dev.json \
+  --dataset /ssd/datasets/raw/public-mirror-v5/dev.json \
   --limit 1 --n-predict 4 --cache-mib 1 --batch 8
 bash scripts/run-moe-m0-docker.sh run --experiment fixture-smoke --phase diagnostic \
   --model /ssd/test/m0/fixture/random-qwen3moe.gguf
@@ -141,7 +141,7 @@ No CPU-assisted expert compute, predictive cache replacement, up/down/gate packi
 
 ## Validation artifacts from this implementation
 
-The successfully downloaded snapshot is `/ssd/test/m0/datasets/public-mirror-v4/`: 12 development requests and 48 confirmation requests across all four domains. Earlier incomplete download directories are retained; do not use them as datasets. An interrupted snapshot can be continued with the same `--name`, `--endpoint` and selection parameters plus `--resume`; saved metadata keeps the repository revision fixed.
+The successfully downloaded snapshot is `/ssd/datasets/raw/public-mirror-v4/`: 12 development requests and 48 confirmation requests across all four domains. Earlier incomplete download directories are retained; do not use them as datasets. An interrupted snapshot can be continued with the same `--name`, `--endpoint` and selection parameters plus `--resume`; saved metadata keeps the repository revision fixed.
 
 The initial `fixture-smoke-v1` and `fixture-dev-v1` runs both passed diagnostic and normal-path correctness on the small random-weight fixture. The former also exercised three interleaved timing repetitions and natural generation. These names identify the exact source snapshot recorded in their manifests; later source changes must be tested under a new experiment name.
 
@@ -160,7 +160,7 @@ The real 48-layer BF16 model also completed a resident reference freeze with 64 
 
 ```bash
 bash scripts/run-moe-m0-docker.sh run --experiment m0-bf16-v1 --phase freeze \
-  --dataset /ssd/test/m0/datasets/public-mirror-v4/dev.json --limit 1 --n-predict 4 --prompt-tokens 64
+  --dataset /ssd/datasets/raw/public-mirror-v4/dev.json --limit 1 --n-predict 4 --prompt-tokens 64
 bash scripts/run-moe-m0-docker.sh run --experiment m0-bf16-v1 --phase diagnostic
 bash scripts/run-moe-m0-docker.sh run --experiment m0-bf16-v1 --phase correctness
 ```

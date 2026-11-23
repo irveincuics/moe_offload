@@ -66,6 +66,7 @@ static void quiet_log(enum ggml_log_level level, const char * text, void *) {
             std::string(text).find("moe_prefetch:") == 0 ||
             std::string(text).find("moe_prefetch_cpu:") == 0 ||
             std::string(text).find("moe_prefetch_phase:") == 0 ||
+            std::string(text).find("moe_prefetch_cache:") == 0 ||
             std::string(text).find("moe_prefetch_prefill:") == 0) { fputs(text, stderr); }
 }
 
@@ -132,6 +133,8 @@ static int run(const json & config) {
     setenv("GGML_MOE_CPU_DECODE_PREFETCH_SLOTS", cpu_decode_slots.c_str(), 1);
     setenv("GGML_MOE_CPU_DECODE_TEMPORAL_WEIGHT", cpu_decode_temporal_weight.c_str(), 1);
     env_flag("GGML_MOE_CPU_ASYNC", config.value("cpu_async", true));
+    setenv("GGML_MOE_CPU_PREFILL_IO_WORKERS", std::to_string(config.value("cpu_prefill_io_workers", 1)).c_str(), 1);
+    env_flag("GGML_MOE_CPU_CYCLIC_CACHE", config.value("cpu_cyclic_cache", false));
     env_flag("GGML_MOE_CPU_PREFILL_EARLY_POLL", config.value("cpu_prefill_early_poll", false));
     setenv("GGML_MOE_CPU_HANDOFF_LAYERS", std::to_string(config.value("cpu_handoff_layers", 0)).c_str(), 1);
     setenv("GGML_MOE_B_ADAPTER", config.value("b_adapter", "").c_str(), 1);
@@ -283,6 +286,8 @@ static int run(const json & config) {
             {"cpu_decode_prefetch_slots", std::stoi(cpu_decode_slots)},
             {"cpu_decode_temporal_weight", std::stod(cpu_decode_temporal_weight)},
             {"cpu_async", config.value("cpu_async", true)},
+            {"cpu_prefill_io_workers", config.value("cpu_prefill_io_workers", 1)},
+            {"cpu_cyclic_cache", config.value("cpu_cyclic_cache", false)},
             {"cpu_prefill_early_poll", config.value("cpu_prefill_early_poll", false)},
             {"cpu_handoff_layers", config.value("cpu_handoff_layers", 0)},
             {"zero_copy", getenv("GGML_MOE_ZERO_COPY") && atoi(getenv("GGML_MOE_ZERO_COPY")) == 1},

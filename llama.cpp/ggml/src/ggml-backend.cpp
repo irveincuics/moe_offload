@@ -818,7 +818,7 @@ public:
                     {
                         std::unique_lock<std::mutex> lock(mutex);
                         condition.wait(lock, [this] {
-                            return !tasks.empty() || (!speculative.empty() && active_speculative == 0) ||
+                            return !tasks.empty() || (!speculative.empty() && active_speculative < speculative_limit) ||
                                 (stopping && speculative.empty());
                         });
                         if (stopping && tasks.empty() && speculative.empty()) {
@@ -875,11 +875,21 @@ public:
         }
     }
 
+    void set_speculative_limit(int limit) {
+        GGML_ASSERT(limit > 0 && size_t(limit) <= workers.size());
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            speculative_limit = limit;
+        }
+        condition.notify_all();
+    }
+
 private:
     std::vector<std::thread>       workers;
     struct work { std::function<void()> fn; uint64_t tag = 0; bool speculative = false; };
     std::deque<work> tasks, speculative;
     int active_speculative = 0;
+    int speculative_limit = 1;
     std::mutex                     mutex;
     std::condition_variable        condition;
     bool                           stopping = false;
@@ -1018,6 +1028,7 @@ public:
         bool                     prefetched = false;
         bool                     prefill_prefetched = false;
         bool                     demanded = false;
+        int                      layer = -1;
         int64_t                  target_step = -1;
         int                      target_layer = -1;
         int                      handoff_layer = -1;
@@ -1076,6 +1087,9 @@ public:
         }
         if (prefetch_mode == "cpu") {
             cpu_async = atoi(getenv("GGML_MOE_CPU_ASYNC")) != 0;
+            if (const char * v = getenv("GGML_MOE_CPU_PREFILL_IO_WORKERS")) { cpu_prefill_io_workers = atoi(v); }
+            if (const char * v = getenv("GGML_MOE_CPU_CYCLIC_CACHE")) { cpu_cyclic_cache = atoi(v) != 0; }
+            GGML_ASSERT(cpu_prefill_io_workers > 0 && cpu_prefill_io_workers <= int(n_workers));
             if (const char * v = getenv("GGML_MOE_CPU_PREFILL_EARLY_POLL")) { cpu_prefill_early_poll = atoi(v) != 0; }
             if (const char * v = getenv("GGML_MOE_CPU_HANDOFF_LAYERS")) { cpu_handoff_layers = atoi(v); }
             cpu_predict_workers.reset(new ggml_ssd_worker_pool(1));
@@ -1111,6 +1125,8 @@ public:
                 GGML_LOG_INFO("moe_prefetch_phase: early_issued=%" PRIu64 " handoff_pinned=%" PRIu64
                         " handoff_hits=%" PRIu64 " handoff_unused=%" PRIu64 " handoff_remaining=%zu\n",
                         cpu_early_issued, handoff_pinned, handoff_hits, handoff_unused, handoff_remaining);
+                GGML_LOG_INFO("moe_prefetch_cache: cyclic=%d cyclic_evictions=%" PRIu64 "\n",
+                        cpu_cyclic_cache, cyclic_evictions);
             }
             report(true);
             GGML_LOG_INFO("moe_prefetch: mode=%s demand=%" PRIu64 " miss=%" PRIu64 " natural=%" PRIu64
@@ -1182,6 +1198,10 @@ public:
         const bool packed = tensor_source.record_size != 0;
         int layer = -1;
         sscanf(tensor->name, "blk.%d.", &layer);
+        if (!speculative && packed && prefetch_mode == "cpu" && io_prefill != (moe_prefetch_decode_step < 0)) {
+            io_prefill = moe_prefetch_decode_step < 0;
+            workers.set_speculative_limit(io_prefill ? cpu_prefill_io_workers : 1);
+        }
         if (!speculative && packed && prefetch_mode == "cpu") { poll_cpu_predictions(layer, backend); }
         if (!speculative && packed && moe_prefetch_decode_step >= 0 && handoff_remaining) {
             // Release at the first Decode deadline. Current demand is protected by requested below.
@@ -1268,7 +1288,14 @@ public:
                              (item.target_step == moe_prefetch_decode_step && item.target_layer >= layer))) {
                         continue;
                     }
-                    if (victim == entries.end() || it->second->last_use < victim->second->last_use) {
+                    const int next_distance = item.layer >= 0 ? (item.layer - layer + 48) % 48 : 0;
+                    const int victim_next_distance = victim != entries.end() && victim->second->layer >= 0 ?
+                        (victim->second->layer - layer + 48) % 48 : 0;
+                    const bool farther = (next_distance ? next_distance : 48) >
+                        (victim_next_distance ? victim_next_distance : 48);
+                    if (victim == entries.end() || (cpu_cyclic_cache && moe_prefetch_decode_step < 0 ?
+                            (farther || (next_distance == victim_next_distance && it->second->last_use < victim->second->last_use)) :
+                            it->second->last_use < victim->second->last_use)) {
                         victim = it;
                     }
                 }
@@ -1287,6 +1314,7 @@ public:
                 }
                 moe_trace.emit("evict", ggml_get_name(victim->first.tensor), victim->first.expert,
                         victim->second->slot, victim->second->data.charged);
+                if (cpu_cyclic_cache && moe_prefetch_decode_step < 0) { ++cyclic_evictions; }
                 resident_bytes -= victim->second->data.charged;
                 if (victim->second->prefetched && !victim->second->demanded) {
                     speculative_bytes -= victim->second->data.charged;
@@ -1321,6 +1349,7 @@ public:
             item->last_use = speculative ? 0 : ++clock;
             item->prefetched = speculative;
             item->prefill_prefetched = speculative && moe_prefetch_decode_step < 0;
+            item->layer = layer;
             item->slot = ++slot_clock;
             resident_bytes += item->data.charged;
             peak_bytes = std::max(peak_bytes, resident_bytes);
@@ -1847,8 +1876,11 @@ private:
     };
     bool cpu_async = true;
     bool cpu_prefill_early_poll = false;
+    bool cpu_cyclic_cache = false, io_prefill = false;
+    int cpu_prefill_io_workers = 1;
     int cpu_handoff_layers = 0;
     uint64_t cpu_early_issued = 0, handoff_pinned = 0, handoff_hits = 0, handoff_unused = 0;
+    uint64_t cyclic_evictions = 0;
     size_t handoff_remaining = 0;
     std::unordered_map<int, std::vector<float>> cpu_routers;
     std::deque<std::shared_ptr<cpu_prediction>> cpu_pending;

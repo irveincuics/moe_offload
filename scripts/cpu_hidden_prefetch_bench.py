@@ -12,7 +12,7 @@ import time
 
 ROOT = Path('/ssd/test/prefetch-cpu-hidden-20261102')
 WORK = Path('/workspace/results/prefetch-cpu-hidden-20261102')
-BINARY = Path('/ssd/test/prefetch-cpu/build/bin/llama-moe-m0')
+BINARY = Path('/ssd/test/prefetch-phase2-20261118/build/bin/llama-moe-m0')
 INPUT = None
 
 
@@ -27,7 +27,7 @@ def config(mode, name, correctness):
         model='/ssd/models/Qwen3-30B-A3B-GGUF/Qwen3-30B-A3B-BF16.gguf',
         pack='/ssd/test/ssd-pack-20261008/weights/Qwen3-30B-A3B-BF16.experts.gguf',
         output=str(ROOT/name),
-        input=str(INPUT) if INPUT else '/workspace/results/ac-prefetch-20261012/data/input-%d.json' % (4 if correctness else 32),
+        input=str(INPUT) if INPUT else '/ssd/datasets/frozen/ac-prefetch-20261012/input-%d.json' % (4 if correctness else 32),
         baseline='async', action='replay', cache_mib=8192, history_reserve_mib=64,
         workers=4, batch=batch, threads=4, gpu_layers=99, gpu_experts=True,
         diagnostic=False, verify_weights=False, save_logits=correctness, ssd_stats=True,
@@ -45,6 +45,16 @@ def config(mode, name, correctness):
         result.update(prefill_prefetch_count=8, prefill_prefetch_slots=32)
     if mode == 'none':
         result.update(prefetch_count=0, prefill_prefetch_count=0, prefill_prefetch_slots=0)
+    if mode.startswith('p2_'):
+        variants = {
+            'p2_full': {},
+            'p2_cyclic': dict(cpu_cyclic_cache=True),
+            'p2_cyclic_h48': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48),
+        }
+        result.update(prefetch='cpu', batch=64, cpu_handoff_layers=32,
+                      cpu_prefill_early_poll=False, cpu_prefill_io_workers=4,
+                      cpu_cyclic_cache=False)
+        result.update(variants[mode])
     return result
 
 
@@ -101,7 +111,7 @@ def report():
         stats = {}
         for line in (ROOT/(name+'.log')).read_text().splitlines():
             prefix = line.split(':', 1)[0]
-            if prefix not in ('ssd_moe_cache', 'moe_prefetch', 'moe_prefetch_prefill', 'moe_prefetch_cpu', 'moe_prefetch_phase'):
+            if prefix not in ('ssd_moe_cache', 'moe_prefetch', 'moe_prefetch_prefill', 'moe_prefetch_cpu', 'moe_prefetch_phase', 'moe_prefetch_cache'):
                 continue
             target = stats.setdefault(prefix, {})
             for key, value in re.findall(r'(\w+)=([0-9.]+)', line):
@@ -126,9 +136,11 @@ def report():
                                for p in baseline.glob('*/logits.f32')}
         else:
             candidates = [v for v in results.values() if not v['status']['correctness']
-                          and v['config']['batch'] == batch and v['status']['mode'].removesuffix('_b64') in ('none', 'cpu')]
+                          and v['config']['batch'] == batch and v['config']['input'] == data['config']['input']]
             if candidates:
-                reference = {r['id']: r['greedy_tokens'] for r in candidates[0]['requests']}
+                reference_run = next((v for v in candidates
+                    if v['status']['mode'].removesuffix('_b64') in ('none', 'cpu')), candidates[0])
+                reference = {r['id']: r['greedy_tokens'] for r in reference_run['requests']}
                 token_checks[name] = {r['id']: r['greedy_tokens'] == reference[r['id']] for r in data['requests']}
     invariants = {}
     for name, data in results.items():
@@ -148,6 +160,8 @@ def report():
                 phase = counters['moe_prefetch_phase']
                 check['bounded_handoff'] = phase['handoff_pinned'] == len(data['requests']) * cfg['cpu_handoff_layers'] * 8
                 check['handoff_released'] = phase['handoff_remaining'] == 0 and phase['handoff_pinned'] == phase['handoff_hits'] + phase['handoff_unused']
+            if cfg.get('cpu_cyclic_cache', False):
+                check['cyclic_cache_active'] = counters['moe_prefetch_cache']['cyclic_evictions'] > 0
         invariants[name] = check
     pooled = {}
     for data in results.values():

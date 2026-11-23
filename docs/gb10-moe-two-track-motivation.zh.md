@@ -93,7 +93,7 @@ v2 的关键调整：先通过 U0—U2 校准共享内存访问路径、总容�
 - 只使用用户既有且运行中的 `moe-llama-dev`，通过 `docker exec` 执行。U0 核对 Docker 上下文、状态和挂载；当前上下文尚不可见该容器时，实验状态为未启动。
 - 新实验产物根目录为宿主机 `/home/cuichengshang/moe_ssd/test/motivation/`，容器内 `/ssd/test/motivation/`；这是规划路径，本文不创建实验目录或启动实验。源码设计文档保存在 workspace 的 `docs/`。
 - 沿用 Qwen3-30B-A3B BF16，48 层、每层 128 个路由专家，decode 每 token 选 8 个。逻辑专家三投影各约 3 MiB，合计 9 MiB；执行前依据 GGUF 实际形状和格式再次确认。
-- 开发集沿用 `/ssd/test/m0/datasets/public-mirror-v4/dev.json` 的 12 请求，四域各 3 条；确认集为同目录 `confirm.json` 的 48 条来源分离请求。
+- 开发集沿用 `/ssd/datasets/raw/public-mirror-v4/dev.json` 的 12 请求，四域各 3 条；确认集为同目录 `confirm.json` 的 48 条来源分离请求。
 - 首轮小试从开发集每域预先按固定 ID 次序选 1 条，最多 32 个自然生成 token；用于估算耗时与筛查粗配置。正式开发实验用原 12 条、最多 128 token、遇 EOG 停止。短版独立建 manifest，不能混入原 M0 结果。
 - 原 12 请求冻结续写实际共 1145 token，不能当作 12×128 个样本。主要单位为独立请求，分开报告 prefill/decode。
 - B 的 decode 微基准使用真实权重及捕获的真实层输入、路由和混合权重；prefill 扩展使用每专家 token 行数和实际激活专家数，不能假定整个 prefill 批次只激活 8 个专家。

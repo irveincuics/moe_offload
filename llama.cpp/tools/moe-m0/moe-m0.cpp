@@ -75,18 +75,19 @@ struct feature_capture {
     int32_t step = -1;
     static bool callback(ggml_tensor * tensor, bool ask, void * data) {
         auto & capture = *(feature_capture *) data;
-        int layer = -1, kind = -1;
-        if (sscanf(tensor->name, "ffn_norm-%d", &layer) == 1) { kind = 0; }
-        else if (sscanf(tensor->name, "ffn_moe_logits-%d", &layer) == 1) { kind = 1; }
-        else if (sscanf(tensor->name, "moe_prefetch_score-%d", &layer) == 1) { kind = 2; }
+        int layer = -1, kind = -1, end = 0;
+        if (sscanf(tensor->name, "ffn_norm-%d%n", &layer, &end) == 1 && !tensor->name[end]) { kind = 0; }
+        else if (sscanf(tensor->name, "ffn_moe_logits-%d%n", &layer, &end) == 1 && !tensor->name[end]) { kind = 1; }
+        else if (sscanf(tensor->name, "moe_prefetch_score-%d%n", &layer, &end) == 1 && !tensor->name[end]) { kind = 2; }
+        else if (sscanf(tensor->name, "ffn_moe_topk-%d%n", &layer, &end) == 1 && !tensor->name[end]) { kind = 3; }
         const bool wanted = capture.step >= 0 && kind >= 0 && tensor->ne[1] == 1;
         if (ask) { return wanted; }
         if (wanted) {
-            std::vector<float> values(ggml_nelements(tensor));
-            ggml_backend_tensor_get(tensor, values.data(), 0, ggml_nbytes(tensor));
-            int32_t header[] = {capture.step, layer, kind, (int32_t) values.size()};
+            std::vector<uint8_t> values(ggml_nbytes(tensor));
+            ggml_backend_tensor_get(tensor, values.data(), 0, values.size());
+            int32_t header[] = {capture.step, layer, kind, (int32_t) ggml_nelements(tensor)};
             capture.file.write((char *) header, sizeof(header));
-            capture.file.write((char *) values.data(), values.size()*sizeof(float));
+            capture.file.write((char *) values.data(), values.size());
         }
         return true;
     }
@@ -134,9 +135,22 @@ static int run(const json & config) {
     setenv("GGML_MOE_CPU_DECODE_TEMPORAL_WEIGHT", cpu_decode_temporal_weight.c_str(), 1);
     env_flag("GGML_MOE_CPU_ASYNC", config.value("cpu_async", true));
     setenv("GGML_MOE_CPU_PREFILL_IO_WORKERS", std::to_string(config.value("cpu_prefill_io_workers", 1)).c_str(), 1);
+    setenv("GGML_MOE_CPU_DECODE_IO_WORKERS", std::to_string(config.value("cpu_decode_io_workers", 1)).c_str(), 1);
+    setenv("GGML_MOE_CPU_PREFILL_DISTANCE", std::to_string(config.value("cpu_prefill_distance", config.value("prefetch_distance", 4))).c_str(), 1);
+    setenv("GGML_MOE_CPU_DECODE_DISTANCE", std::to_string(config.value("cpu_decode_distance", config.value("prefetch_distance", 4))).c_str(), 1);
     env_flag("GGML_MOE_CPU_CYCLIC_CACHE", config.value("cpu_cyclic_cache", false));
     env_flag("GGML_MOE_CPU_PREFILL_EARLY_POLL", config.value("cpu_prefill_early_poll", false));
     setenv("GGML_MOE_CPU_HANDOFF_LAYERS", std::to_string(config.value("cpu_handoff_layers", 0)).c_str(), 1);
+    env_flag("GGML_MOE_CPU_SSD_AWARE", config.value("cpu_ssd_aware", false));
+    setenv("GGML_MOE_CPU_SSD_MAX_SLOTS", std::to_string(config.value("cpu_ssd_max_slots", 8)).c_str(), 1);
+    setenv("GGML_MOE_CPU_SSD_DEADLINE_SCALE", std::to_string(config.value("cpu_ssd_deadline_scale", 1.0)).c_str(), 1);
+    env_flag("GGML_MOE_CPU_SSD_RETAIN", config.value("cpu_ssd_retain", true));
+    env_flag("GGML_MOE_CPU_SSD_REUSE", config.value("cpu_ssd_reuse", false));
+    setenv("GGML_MOE_CPU_SSD_REUSE_DECAY_STEPS",
+            std::to_string(config.value("cpu_ssd_reuse_decay_steps", 4)).c_str(), 1);
+    setenv("GGML_MOE_CPU_SSD_ADMISSION_RATIO",
+            std::to_string(config.value("cpu_ssd_admission_ratio", 0.0)).c_str(), 1);
+    setenv("GGML_MOE_CPU_DRAFT_MODEL", config.value("cpu_draft_model", "").c_str(), 1);
     setenv("GGML_MOE_B_ADAPTER", config.value("b_adapter", "").c_str(), 1);
     setenv("GGML_MOE_B_MARGIN", std::to_string(config.value("b_margin", prefetch == "cpu" ? 0.25 : 0.0)).c_str(), 1);
 
@@ -287,9 +301,20 @@ static int run(const json & config) {
             {"cpu_decode_temporal_weight", std::stod(cpu_decode_temporal_weight)},
             {"cpu_async", config.value("cpu_async", true)},
             {"cpu_prefill_io_workers", config.value("cpu_prefill_io_workers", 1)},
+            {"cpu_decode_io_workers", config.value("cpu_decode_io_workers", 1)},
+            {"cpu_prefill_distance", config.value("cpu_prefill_distance", config.value("prefetch_distance", 4))},
+            {"cpu_decode_distance", config.value("cpu_decode_distance", config.value("prefetch_distance", 4))},
             {"cpu_cyclic_cache", config.value("cpu_cyclic_cache", false)},
             {"cpu_prefill_early_poll", config.value("cpu_prefill_early_poll", false)},
             {"cpu_handoff_layers", config.value("cpu_handoff_layers", 0)},
+            {"cpu_ssd_aware", config.value("cpu_ssd_aware", false)},
+            {"cpu_ssd_max_slots", config.value("cpu_ssd_max_slots", 8)},
+            {"cpu_ssd_deadline_scale", config.value("cpu_ssd_deadline_scale", 1.0)},
+            {"cpu_ssd_retain", config.value("cpu_ssd_retain", true)},
+            {"cpu_ssd_reuse", config.value("cpu_ssd_reuse", false)},
+            {"cpu_ssd_reuse_decay_steps", config.value("cpu_ssd_reuse_decay_steps", 4)},
+            {"cpu_ssd_admission_ratio", config.value("cpu_ssd_admission_ratio", 0.0)},
+            {"cpu_draft_model", config.value("cpu_draft_model", "")},
             {"zero_copy", getenv("GGML_MOE_ZERO_COPY") && atoi(getenv("GGML_MOE_ZERO_COPY")) == 1},
             {"history_reserve_mib", reserve_mib}, {"expert_cache_mib", cache_mib - reserve_mib},
             {"ssd_pack", ssd_pack},

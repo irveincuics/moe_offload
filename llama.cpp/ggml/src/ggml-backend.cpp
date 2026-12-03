@@ -27,6 +27,7 @@
 #include <deque>
 #include <functional>
 #include <future>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -808,6 +809,12 @@ static bool ggml_is_view_op(enum ggml_op op) {
 
 class ggml_ssd_worker_pool {
 public:
+    struct load {
+        size_t demand_queued = 0, speculative_queued = 0;
+        int demand_active = 0, speculative_active = 0;
+        uint64_t demand_bytes = 0, speculative_bytes = 0;
+    };
+
     explicit ggml_ssd_worker_pool(uint32_t n_workers) {
         n_workers = std::max<uint32_t>(1, n_workers);
         workers.reserve(n_workers);
@@ -826,14 +833,20 @@ public:
                         }
                         if (!tasks.empty()) {
                             task = std::move(tasks.front()); tasks.pop_front();
+                            demand_queued_bytes -= task.bytes; ++active_demand; active_demand_bytes += task.bytes;
                         } else {
-                            task = std::move(speculative.front()); speculative.pop_front(); ++active_speculative;
+                            task = std::move(speculative.front()); speculative.pop_front();
+                            speculative_queued_bytes -= task.bytes; ++active_speculative; active_speculative_bytes += task.bytes;
                         }
                     }
                     task.fn();
-                    if (task.speculative) {
+                    {
                         std::lock_guard<std::mutex> lock(mutex);
-                        --active_speculative;
+                        if (task.speculative) {
+                            --active_speculative; active_speculative_bytes -= task.bytes;
+                        } else {
+                            --active_demand; active_demand_bytes -= task.bytes;
+                        }
                     }
                     condition.notify_all();
                 }
@@ -852,12 +865,14 @@ public:
         }
     }
 
-    std::shared_future<bool> submit(std::function<bool()> fn, bool low_priority = false, uint64_t tag = 0) {
+    std::shared_future<bool> submit(std::function<bool()> fn, bool low_priority = false, uint64_t tag = 0,
+            uint64_t bytes = 0) {
         auto task = std::make_shared<std::packaged_task<bool()>>(std::move(fn));
         std::shared_future<bool> result = task->get_future().share();
         {
             std::lock_guard<std::mutex> lock(mutex);
-            (low_priority ? speculative : tasks).push_back({[task] { (*task)(); }, tag, low_priority});
+            (low_priority ? speculative : tasks).push_back({[task] { (*task)(); }, tag, low_priority, bytes});
+            (low_priority ? speculative_queued_bytes : demand_queued_bytes) += bytes;
         }
         condition.notify_one();
         return result;
@@ -875,6 +890,19 @@ public:
         }
     }
 
+    bool cancel(uint64_t tag) {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (auto it = speculative.begin(); it != speculative.end(); ++it) {
+            if (it->tag == tag) {
+                speculative_queued_bytes -= it->bytes;
+                speculative.erase(it);
+                condition.notify_all();
+                return true;
+            }
+        }
+        return false;
+    }
+
     void set_speculative_limit(int limit) {
         GGML_ASSERT(limit > 0 && size_t(limit) <= workers.size());
         {
@@ -884,10 +912,20 @@ public:
         condition.notify_all();
     }
 
+    load current_load() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return {tasks.size(), speculative.size(), active_demand, active_speculative,
+                demand_queued_bytes + active_demand_bytes,
+                speculative_queued_bytes + active_speculative_bytes};
+    }
+
 private:
     std::vector<std::thread>       workers;
-    struct work { std::function<void()> fn; uint64_t tag = 0; bool speculative = false; };
+    struct work { std::function<void()> fn; uint64_t tag = 0; bool speculative = false; uint64_t bytes = 0; };
     std::deque<work> tasks, speculative;
+    uint64_t demand_queued_bytes = 0, speculative_queued_bytes = 0;
+    uint64_t active_demand_bytes = 0, active_speculative_bytes = 0;
+    int active_demand = 0;
     int active_speculative = 0;
     int speculative_limit = 1;
     std::mutex                     mutex;
@@ -1028,6 +1066,8 @@ public:
         bool                     prefetched = false;
         bool                     prefill_prefetched = false;
         bool                     demanded = false;
+        bool                     ssd_retained = false;
+        uint16_t                 reuse_score = 0;
         int                      layer = -1;
         int64_t                  target_step = -1;
         int                      target_layer = -1;
@@ -1079,6 +1119,8 @@ public:
         if (prefetch_mode == "cpu" || prefetch_mode == "cpu_history") {
             prefetch_count = atoi(getenv("GGML_MOE_PREFETCH_COUNT"));
             prefetch_distance = atoi(getenv("GGML_MOE_PREFETCH_DISTANCE"));
+            cpu_prefill_distance = prefetch_distance;
+            cpu_decode_distance = prefetch_distance;
             prefill_prefetch_count = atoi(getenv("GGML_MOE_PREFILL_PREFETCH_COUNT"));
             prefill_prefetch_slots = atoi(getenv("GGML_MOE_PREFILL_PREFETCH_SLOTS"));
             cpu_decode_prefetch_slots = atoi(getenv("GGML_MOE_CPU_DECODE_PREFETCH_SLOTS"));
@@ -1087,11 +1129,34 @@ public:
         }
         if (prefetch_mode == "cpu") {
             cpu_async = atoi(getenv("GGML_MOE_CPU_ASYNC")) != 0;
+            if (const char * v = getenv("GGML_MOE_CPU_PREFILL_DISTANCE")) { cpu_prefill_distance = atoi(v); }
+            if (const char * v = getenv("GGML_MOE_CPU_DECODE_DISTANCE")) { cpu_decode_distance = atoi(v); }
             if (const char * v = getenv("GGML_MOE_CPU_PREFILL_IO_WORKERS")) { cpu_prefill_io_workers = atoi(v); }
+            if (const char * v = getenv("GGML_MOE_CPU_DECODE_IO_WORKERS")) { cpu_decode_io_workers = atoi(v); }
             if (const char * v = getenv("GGML_MOE_CPU_CYCLIC_CACHE")) { cpu_cyclic_cache = atoi(v) != 0; }
             GGML_ASSERT(cpu_prefill_io_workers > 0 && cpu_prefill_io_workers <= int(n_workers));
+            GGML_ASSERT(cpu_decode_io_workers > 0 && cpu_decode_io_workers <= int(n_workers));
+            GGML_ASSERT(cpu_prefill_distance > 0 && cpu_prefill_distance < 48);
+            GGML_ASSERT(cpu_decode_distance > 0 && cpu_decode_distance < 48);
             if (const char * v = getenv("GGML_MOE_CPU_PREFILL_EARLY_POLL")) { cpu_prefill_early_poll = atoi(v) != 0; }
             if (const char * v = getenv("GGML_MOE_CPU_HANDOFF_LAYERS")) { cpu_handoff_layers = atoi(v); }
+            if (const char * v = getenv("GGML_MOE_CPU_SSD_AWARE")) { cpu_ssd_aware = atoi(v) != 0; }
+            if (const char * v = getenv("GGML_MOE_CPU_SSD_MAX_SLOTS")) { cpu_ssd_max_slots = atoi(v); }
+            if (const char * v = getenv("GGML_MOE_CPU_SSD_DEADLINE_SCALE")) { cpu_ssd_deadline_scale = atof(v); }
+            if (const char * v = getenv("GGML_MOE_CPU_SSD_RETAIN")) { cpu_ssd_retain = atoi(v) != 0; }
+            if (const char * v = getenv("GGML_MOE_CPU_SSD_REUSE")) { cpu_ssd_reuse = atoi(v) != 0; }
+            if (const char * v = getenv("GGML_MOE_CPU_SSD_REUSE_DECAY_STEPS")) {
+                cpu_ssd_reuse_decay_steps = atoi(v);
+            }
+            if (const char * v = getenv("GGML_MOE_CPU_SSD_ADMISSION_RATIO")) {
+                cpu_ssd_admission_ratio = atof(v);
+            }
+            if (const char * v = getenv("GGML_MOE_CPU_DRAFT_MODEL")) {
+                if (v[0]) { load_cpu_draft_model(v); }
+            }
+            GGML_ASSERT(cpu_ssd_max_slots >= cpu_decode_prefetch_slots);
+            GGML_ASSERT(cpu_ssd_reuse_decay_steps > 0);
+            GGML_ASSERT(cpu_ssd_admission_ratio >= 0 && cpu_ssd_admission_ratio <= 1);
             cpu_predict_workers.reset(new ggml_ssd_worker_pool(1));
         }
         if (prefetch_mode == "cpu_history") {
@@ -1120,13 +1185,24 @@ public:
             if (prefetch_mode == "cpu") {
                 GGML_LOG_INFO("moe_prefetch_cpu: async=%d jobs=%" PRIu64 " expired=%" PRIu64
                         " pending=%zu router_bytes=%zu router_load_us=%" PRIu64 " snapshot_us=%" PRIu64
-                        " compute_us=%" PRIu64 "\n", cpu_async, cpu_jobs, cpu_expired,
-                        cpu_pending.size(), cpu_router_bytes, cpu_router_load_us, cpu_snapshot_us, cpu_compute_us.load());
+                        " compute_us=%" PRIu64 " draft_bytes=%zu draft_jobs=%" PRIu64 "\n", cpu_async, cpu_jobs, cpu_expired,
+                        cpu_pending.size(), cpu_router_bytes, cpu_router_load_us, cpu_snapshot_us, cpu_compute_us.load(),
+                        cpu_draft_bytes, cpu_draft_jobs.load());
                 GGML_LOG_INFO("moe_prefetch_phase: early_issued=%" PRIu64 " handoff_pinned=%" PRIu64
                         " handoff_hits=%" PRIu64 " handoff_unused=%" PRIu64 " handoff_remaining=%zu\n",
                         cpu_early_issued, handoff_pinned, handoff_hits, handoff_unused, handoff_remaining);
-                GGML_LOG_INFO("moe_prefetch_cache: cyclic=%d cyclic_evictions=%" PRIu64 "\n",
-                        cpu_cyclic_cache, cyclic_evictions);
+                GGML_LOG_INFO("moe_prefetch_cache: cyclic=%d cyclic_evictions=%" PRIu64
+                        " ssd_aware=%d ssd_reads=%" PRIu64 " ssd_service_us=%" PRIu64
+                        " ssd_layer_us=%" PRIu64 " ssd_decisions=%" PRIu64 " ssd_slot_sum=%" PRIu64
+                        " ssd_expanded=%" PRIu64 " ssd_pressure=%" PRIu64 " ssd_qpeak=%zu"
+                        " ssd_qbytes=%" PRIu64 " ssd_retained=%" PRIu64 " ssd_retained_hits=%" PRIu64
+                        " ssd_retained_evictions=%" PRIu64 " ssd_cancelled=%" PRIu64
+                        " ssd_lfu_evictions=%" PRIu64 " ssd_admission_skipped=%" PRIu64 "\n",
+                        cpu_cyclic_cache, cyclic_evictions, cpu_ssd_aware, ssd_decode_reads.load(),
+                        ssd_decode_service_ewma_us.load(), cpu_decode_layer_ewma_us, ssd_slot_decisions,
+                        ssd_slot_sum, ssd_slot_expanded, ssd_demand_pressure, ssd_queue_peak,
+                        ssd_queue_bytes_peak, ssd_retained, ssd_retained_hits, ssd_retained_evictions,
+                        ssd_cancelled, ssd_lfu_evictions, ssd_admission_skipped);
             }
             report(true);
             GGML_LOG_INFO("moe_prefetch: mode=%s demand=%" PRIu64 " miss=%" PRIu64 " natural=%" PRIu64
@@ -1200,7 +1276,7 @@ public:
         sscanf(tensor->name, "blk.%d.", &layer);
         if (!speculative && packed && prefetch_mode == "cpu" && io_prefill != (moe_prefetch_decode_step < 0)) {
             io_prefill = moe_prefetch_decode_step < 0;
-            workers.set_speculative_limit(io_prefill ? cpu_prefill_io_workers : 1);
+            workers.set_speculative_limit(io_prefill ? cpu_prefill_io_workers : cpu_decode_io_workers);
         }
         if (!speculative && packed && prefetch_mode == "cpu") { poll_cpu_predictions(layer, backend); }
         if (!speculative && packed && moe_prefetch_decode_step >= 0 && handoff_remaining) {
@@ -1218,7 +1294,33 @@ public:
         const bool track_prefill = (prefetch_mode == "bguf" || prefetch_mode == "cpu" || prefetch_mode == "cpu_history") && moe_prefetch_decode_step < 0;
         if (!speculative && packed && (moe_prefetch_decode_step >= 0 || track_prefill) &&
                 (last_demand_step != moe_prefetch_decode_step || last_demand_layer != layer)) {
+            const auto demand_now = std::chrono::steady_clock::now();
+            if (moe_prefetch_decode_step >= 0) {
+                const bool sequential = last_demand_step >= 0 &&
+                        ((last_demand_step == moe_prefetch_decode_step && last_demand_layer + 1 == layer) ||
+                         (last_demand_step + 1 == moe_prefetch_decode_step && last_demand_layer == 47 && layer == 0));
+                if (sequential) {
+                    const uint64_t elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                            demand_now - cpu_decode_layer_begin).count();
+                    const uint64_t compute = elapsed > cpu_decode_interval_wait_us ? elapsed - cpu_decode_interval_wait_us : 0;
+                    if (compute) {
+                        cpu_decode_layer_ewma_us = cpu_decode_layer_ewma_us ?
+                                (7 * cpu_decode_layer_ewma_us + compute) / 8 : compute;
+                    }
+                }
+                cpu_decode_layer_begin = demand_now;
+                cpu_decode_interval_wait_us = 0;
+            } else {
+                cpu_decode_layer_begin = {};
+                cpu_decode_interval_wait_us = 0;
+            }
             last_demand_step = moe_prefetch_decode_step; last_demand_layer = layer;
+            if (cpu_ssd_reuse && moe_prefetch_decode_step >= 0 &&
+                    (ssd_reuse_decay_step < 0 ||
+                     moe_prefetch_decode_step - ssd_reuse_decay_step >= cpu_ssd_reuse_decay_steps)) {
+                for (auto & value : entries) { value.second->reuse_score /= 2; }
+                ssd_reuse_decay_step = moe_prefetch_decode_step;
+            }
             if (moe_prefetch_decode_step >= 0 && route_dump.is_open()) {
                 int32_t record[10] = {int32_t(moe_prefetch_decode_step), layer};
                 GGML_ASSERT(expert_ids.size() == 8);
@@ -1234,6 +1336,11 @@ public:
                     continue;
                 }
                 auto & item = *it->second;
+                item.reuse_score = std::min<uint16_t>(255, item.reuse_score + 1);
+                if (item.ssd_retained) {
+                    item.ssd_retained = false;
+                    ++ssd_retained_hits;
+                }
                 if (item.prefetched && !item.demanded) {
                     const bool ready = item.ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
                     if (track_prefill) {
@@ -1293,9 +1400,17 @@ public:
                         (victim->second->layer - layer + 48) % 48 : 0;
                     const bool farther = (next_distance ? next_distance : 48) >
                         (victim_next_distance ? victim_next_distance : 48);
-                    if (victim == entries.end() || (cpu_cyclic_cache && moe_prefetch_decode_step < 0 ?
-                            (farther || (next_distance == victim_next_distance && it->second->last_use < victim->second->last_use)) :
-                            it->second->last_use < victim->second->last_use)) {
+                    const bool ssd_costly = cpu_ssd_reuse && moe_prefetch_decode_step >= 0 &&
+                            ssd_decode_over_deadline();
+                    const bool lower_reuse = victim != entries.end() &&
+                            (it->second->reuse_score < victim->second->reuse_score ||
+                             (it->second->reuse_score == victim->second->reuse_score &&
+                              it->second->last_use < victim->second->last_use));
+                    if (victim == entries.end() || (ssd_costly ? lower_reuse :
+                            (cpu_cyclic_cache && moe_prefetch_decode_step < 0 ?
+                             (farther || (next_distance == victim_next_distance &&
+                                          it->second->last_use < victim->second->last_use)) :
+                             it->second->last_use < victim->second->last_use))) {
                         victim = it;
                     }
                 }
@@ -1319,6 +1434,10 @@ public:
                 if (victim->second->prefetched && !victim->second->demanded) {
                     speculative_bytes -= victim->second->data.charged;
                     if (victim->second->prefill_prefetched) { ++pf_prefill_unused; } else { ++pf_unused; }
+                }
+                if (victim->second->ssd_retained) { ++ssd_retained_evictions; }
+                if (cpu_ssd_reuse && moe_prefetch_decode_step >= 0 && ssd_decode_over_deadline()) {
+                    ++ssd_lfu_evictions;
                 }
                 entries.erase(victim);
                 n_evictions++;
@@ -1347,6 +1466,7 @@ public:
             auto item = std::make_shared<entry>();
             item->data.resize(read_size, alignment);
             item->last_use = speculative ? 0 : ++clock;
+            item->reuse_score = speculative ? 0 : 1;
             item->prefetched = speculative;
             item->prefill_prefetched = speculative && moe_prefetch_decode_step < 0;
             item->layer = layer;
@@ -1363,7 +1483,8 @@ public:
             moe_trace.emit("enqueue", ggml_get_name(cache_tensor), id, item->slot, read_size);
             // Avoid a future/entry cycle while keeping a running task's data alive.
             std::weak_ptr<entry> weak_item = item;
-            item->ready = workers.submit([this, weak_item, source, fallback, id, expert_size, read_size, packed] {
+            const bool read_prefill = moe_prefetch_decode_step < 0;
+            item->ready = workers.submit([this, weak_item, source, fallback, id, expert_size, read_size, packed, read_prefill] {
                 const auto target = weak_item.lock();
                 if (!target) { return false; }
                 const auto begin = std::chrono::steady_clock::now();
@@ -1390,7 +1511,10 @@ public:
                 n_bounce_bytes += bounce_bytes;
                 n_logical_bytes += read_size;
                 if (packed) { n_packed_reads++; }
-                n_io_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count();
+                const uint64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - begin).count();
+                n_io_us += elapsed_us;
+                if (!read_prefill) { update_decode_ssd_service(elapsed_us); }
                 moe_trace.emit("io_complete", ggml_get_name(source.tensor), id, target->slot, physical_bytes,
                         !ok ? "mmap_fallback" : direct ? "direct_pread" : "buffered_pread");
                 if (verify_weights && !packed) {
@@ -1399,7 +1523,7 @@ public:
                     if (!equal) { return false; }
                 }
                 return true;
-            }, speculative, item->slot);
+            }, speculative, item->slot, read_size);
             entries.emplace(k, item);
             result.push_back({std::move(item), source.slice_offset, slice_size});
         }
@@ -1551,16 +1675,72 @@ public:
     void expire_predictions(int layer) {
         for (auto it = entries.begin(); it != entries.end();) {
             auto & item = *it->second;
-            if (item.prefetched && !item.demanded && !item.copy_backend &&
-                    (item.target_step < moe_prefetch_decode_step ||
-                     (item.target_step == moe_prefetch_decode_step && item.target_layer <= layer)) &&
-                    item.ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-                resident_bytes -= item.data.charged; speculative_bytes -= item.data.charged;
+            const bool expired = item.target_step < moe_prefetch_decode_step ||
+                    (item.target_step == moe_prefetch_decode_step && item.target_layer <= layer);
+            if (item.prefetched && !item.demanded && !item.copy_backend && expired &&
+                    cpu_ssd_aware && ssd_decode_over_deadline() &&
+                    item.ready.wait_for(std::chrono::seconds(0)) != std::future_status::ready &&
+                    workers.cancel(item.slot)) {
+                resident_bytes -= item.data.charged;
+                speculative_bytes -= item.data.charged;
                 if (item.prefill_prefetched) { ++pf_prefill_unused; } else { ++pf_unused; }
-                moe_trace.emit("evict", it->first.tensor->name, it->first.expert, item.slot, item.data.charged, "prediction_expired");
+                ++ssd_cancelled;
                 it = entries.erase(it);
+            } else if (item.prefetched && !item.demanded && !item.copy_backend && expired &&
+                    item.ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                speculative_bytes -= item.data.charged;
+                if (item.prefill_prefetched) { ++pf_prefill_unused; } else { ++pf_unused; }
+                if (!item.prefill_prefetched && cpu_ssd_retain && ssd_decode_over_deadline()) {
+                    item.prefetched = false;
+                    item.ssd_retained = true;
+                    item.last_use = 0;
+                    ++ssd_retained;
+                    ++it;
+                } else {
+                    resident_bytes -= item.data.charged;
+                    moe_trace.emit("evict", it->first.tensor->name, it->first.expert, item.slot, item.data.charged, "prediction_expired");
+                    it = entries.erase(it);
+                }
             } else { ++it; }
         }
+    }
+
+    void update_decode_ssd_service(uint64_t elapsed_us) {
+        ++ssd_decode_reads;
+        uint64_t value = ssd_decode_service_ewma_us.load();
+        while (!ssd_decode_service_ewma_us.compare_exchange_weak(value,
+                value ? (7 * value + elapsed_us) / 8 : elapsed_us)) {}
+    }
+
+    bool ssd_decode_over_deadline() const {
+        const uint64_t service_us = ssd_decode_service_ewma_us.load();
+        return cpu_ssd_aware && service_us && cpu_decode_layer_ewma_us &&
+            service_us > cpu_ssd_deadline_scale * cpu_decode_layer_ewma_us * cpu_decode_distance;
+    }
+
+    int ssd_decode_slots() {
+        const auto load = workers.current_load();
+        ssd_queue_peak = std::max(ssd_queue_peak,
+                load.demand_queued + load.speculative_queued + size_t(load.demand_active + load.speculative_active));
+        ssd_queue_bytes_peak = std::max(ssd_queue_bytes_peak, load.demand_bytes + load.speculative_bytes);
+        const uint64_t service_us = ssd_decode_service_ewma_us.load();
+        int slots = cpu_decode_prefetch_slots;
+        const uint64_t deadline_us = uint64_t(cpu_ssd_deadline_scale *
+                cpu_decode_layer_ewma_us * cpu_decode_distance);
+        if (service_us > deadline_us && cpu_decode_layer_ewma_us) {
+            const uint64_t overdue_layers = (service_us - deadline_us + cpu_decode_layer_ewma_us - 1) /
+                    cpu_decode_layer_ewma_us;
+            slots = std::min(cpu_ssd_max_slots,
+                    cpu_decode_prefetch_slots + prefetch_count * int(overdue_layers));
+        }
+        if (load.demand_queued || load.demand_active) {
+            slots = cpu_decode_prefetch_slots;
+            ++ssd_demand_pressure;
+        }
+        ++ssd_slot_decisions;
+        ssd_slot_sum += slots;
+        ssd_slot_expanded += slots > cpu_decode_prefetch_slots;
+        return slots;
     }
 
     void submit_predictions(int target_layer, int64_t target_step, const std::vector<int> & ranked,
@@ -1571,7 +1751,9 @@ public:
         const size_t charged = source.record_size + source.file->alignment - 1;
         const size_t reserve = 16 * charged;
         const int max_count = count >= 0 ? count : prefetch_count;
-        const int max_slots = slot_limit >= 0 ? slot_limit : 4;
+        const int configured_slots = slot_limit >= 0 ? slot_limit : 4;
+        const int max_slots = cpu_ssd_aware && !prefill && prefetch_mode == "cpu" ?
+                ssd_decode_slots() : configured_slots;
         const size_t mode_limit = prefetch_mode == "cpu" || prefetch_mode == "cpu_history" || prefetch_mode.compare(0, 2, "bg") == 0 ? max_slots * charged : 128 * 1024 * 1024;
         const size_t limit = std::min<size_t>(mode_limit, capacity > reserve ? capacity - reserve : 0);
         int submitted = 0;
@@ -1600,11 +1782,12 @@ public:
     void prepare_cpu_routers(const ggml_cgraph & graph) {
         if (prefetch_mode != "cpu" || !cpu_routers.empty()) { return; }
         const auto begin = std::chrono::steady_clock::now();
+        const int first_target = std::min(cpu_prefill_distance, cpu_decode_distance);
         for (int i = 0; i < graph.n_leafs; ++i) {
             const auto * tensor = graph.leafs[i];
             int layer = -1, end = 0;
             sscanf(tensor->name, "blk.%d.ffn_gate_inp.weight%n", &layer, &end);
-            if (!end || tensor->name[end] || layer < prefetch_distance) { continue; }
+            if (!end || tensor->name[end] || layer < first_target) { continue; }
             auto & weights = cpu_routers[layer];
             weights.resize(ggml_nelements(tensor));
             GGML_ASSERT(ggml_is_contiguous(tensor));
@@ -1617,7 +1800,7 @@ public:
             }
             cpu_router_bytes += weights.size() * sizeof(float);
         }
-        GGML_ASSERT(cpu_routers.size() == size_t(48 - prefetch_distance));
+        GGML_ASSERT(cpu_routers.size() == size_t(48 - first_target));
         cpu_router_load_us += std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - begin).count();
     }
@@ -1639,17 +1822,50 @@ public:
         return sum;
     }
 
+    void load_cpu_draft_model(const char * path) {
+        std::ifstream input(path, std::ios::binary);
+        char magic[8];
+        uint32_t version, layers, experts, width, distance, rank, models;
+        input.read(magic, sizeof(magic));
+        input.read((char *) &version, sizeof(version));
+        input.read((char *) &layers, sizeof(layers));
+        input.read((char *) &experts, sizeof(experts));
+        input.read((char *) &width, sizeof(width));
+        input.read((char *) &distance, sizeof(distance));
+        input.read((char *) &rank, sizeof(rank));
+        input.read((char *) &models, sizeof(models));
+        GGML_ASSERT(input && memcmp(magic, "MOEDRFT1", 8) == 0 && version == 1);
+        GGML_ASSERT(layers == 48 && experts == 128 && distance == uint32_t(cpu_decode_distance));
+        GGML_ASSERT(models == layers - distance && width > 0 && rank > 0);
+        cpu_draft_width = width;
+        cpu_draft_rank = rank;
+        cpu_draft_layers.resize(models);
+        for (auto & model : cpu_draft_layers) {
+            model.mean.resize(width);
+            model.inv_std.resize(width);
+            model.w1.resize(size_t(rank) * width);
+            model.b1.resize(rank);
+            model.w2.resize(size_t(experts) * rank);
+            model.b2.resize(experts);
+            for (auto * values : {&model.mean, &model.inv_std, &model.w1, &model.b1, &model.w2, &model.b2}) {
+                input.read((char *) values->data(), values->size() * sizeof(float));
+                cpu_draft_bytes += values->size() * sizeof(float);
+            }
+        }
+        GGML_ASSERT(input.peek() == std::ifstream::traits_type::eof());
+    }
+
     void poll_cpu_predictions(int current_layer, ggml_backend_t backend) {
         while (!cpu_pending.empty()) {
             auto job = cpu_pending.front();
             if (job->done.wait_for(std::chrono::seconds(0)) != std::future_status::ready) { break; }
             job->done.get();
             cpu_pending.pop_front();
-            if (job->step != moe_prefetch_decode_step || job->layer + prefetch_distance <= current_layer) {
+            if (job->step != moe_prefetch_decode_step || job->target_layer <= current_layer) {
                 ++cpu_expired;
                 continue;
             }
-            consume_values(job->layer, job->tokens, 128, job->values, backend);
+            consume_values(job->layer, job->tokens, 128, job->values, backend, job->distance);
         }
     }
 
@@ -1659,29 +1875,53 @@ public:
         poll_cpu_predictions(layer, backend);
         expire_predictions(layer - 1);
         const bool prefill = moe_prefetch_decode_step < 0;
+        const int distance = prefill ? cpu_prefill_distance : cpu_decode_distance;
         if (prefill) { pf_prefill_score_sync_us += sync_us; ++pf_prefill_score_events; }
         else { pf_score_sync_us += sync_us; ++pf_score_events; }
         // At most one lookahead window can occupy snapshots and CPU queue entries.
-        if (cpu_pending.size() >= size_t(prefetch_distance)) { ++cpu_expired; return; }
+        if (cpu_pending.size() >= size_t(distance)) { ++cpu_expired; return; }
         GGML_ASSERT(tensor->type == GGML_TYPE_F32 && ggml_is_contiguous(tensor));
         const auto begin = std::chrono::steady_clock::now();
         auto job = std::make_shared<cpu_prediction>();
-        job->layer = layer; job->step = moe_prefetch_decode_step; job->tokens = tensor->ne[1];
+        job->layer = layer; job->target_layer = layer + distance; job->distance = distance;
+        job->step = moe_prefetch_decode_step; job->tokens = tensor->ne[1];
+        job->use_draft = !prefill && !cpu_draft_layers.empty();
         job->hidden.resize(ggml_nelements(tensor));
         job->values.resize(128 * job->tokens);
         ggml_backend_tensor_get(tensor, job->hidden.data(), 0, ggml_nbytes(tensor));
         cpu_snapshot_us += std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - begin).count();
-        const auto * weights = &cpu_routers.at(layer + prefetch_distance);
+        const auto * weights = job->use_draft ? nullptr : &cpu_routers.at(job->target_layer);
         const int64_t width = tensor->ne[0];
+        GGML_ASSERT(!job->use_draft || (width == cpu_draft_width && job->layer < int(cpu_draft_layers.size())));
         auto * result = job.get();
         ++cpu_jobs;
         job->done = cpu_predict_workers->submit([this, result, weights, width] {
             const auto start = std::chrono::steady_clock::now();
-            for (int64_t t = 0; t < result->tokens; ++t) {
-                for (int e = 0; e < 128; ++e) {
-                    result->values[t * 128 + e] = cpu_router_dot(weights->data() + e * width,
-                            result->hidden.data() + t * width, width);
+            if (result->use_draft) {
+                const auto & model = cpu_draft_layers[result->layer];
+                std::vector<float> normalized(width), activation(cpu_draft_rank);
+                for (int64_t t = 0; t < result->tokens; ++t) {
+                    const float * hidden = result->hidden.data() + t * width;
+                    for (int64_t i = 0; i < width; ++i) {
+                        normalized[i] = (hidden[i] - model.mean[i]) * model.inv_std[i];
+                    }
+                    for (int r = 0; r < cpu_draft_rank; ++r) {
+                        activation[r] = model.b1[r] + cpu_router_dot(
+                                model.w1.data() + size_t(r) * width, normalized.data(), width);
+                    }
+                    for (int e = 0; e < 128; ++e) {
+                        result->values[t * 128 + e] = model.b2[e] + cpu_router_dot(
+                                model.w2.data() + size_t(e) * cpu_draft_rank, activation.data(), cpu_draft_rank);
+                    }
+                }
+                ++cpu_draft_jobs;
+            } else {
+                for (int64_t t = 0; t < result->tokens; ++t) {
+                    for (int e = 0; e < 128; ++e) {
+                        result->values[t * 128 + e] = cpu_router_dot(weights->data() + e * width,
+                                result->hidden.data() + t * width, width);
+                    }
                 }
             }
             cpu_compute_us += std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1691,16 +1931,17 @@ public:
         if (cpu_async) { cpu_pending.push_back(job); }
         else {
             job->done.get();
-            consume_values(layer, job->tokens, 128, job->values, backend);
+            consume_values(layer, job->tokens, 128, job->values, backend, job->distance);
         }
     }
 
     bool needs_score(const ggml_tensor * tensor) const {
         if (prefetch_mode == "cpu") {
             int layer = -1, end = 0;
+            const int distance = moe_prefetch_decode_step < 0 ? cpu_prefill_distance : cpu_decode_distance;
             return (moe_prefetch_decode_step < 0 ? prefill_prefetch_count : prefetch_count) > 0 &&
                 sscanf(tensor->name, "ffn_norm-%d%n", &layer, &end) == 1 && !tensor->name[end] &&
-                layer + prefetch_distance < 48;
+                layer + distance < 48;
         }
         const bool active_step = moe_prefetch_decode_step >= 0 ||
             (prefetch_mode == "bguf" && moe_prefetch_decode_step < 0);
@@ -1721,8 +1962,9 @@ public:
     }
 
     void consume_values(int layer, int64_t tokens, int64_t experts, const std::vector<float> & values,
-            ggml_backend_t backend) {
+            ggml_backend_t backend, int distance = -1) {
         const bool prefill = moe_prefetch_decode_step < 0;
+        if (distance < 0) { distance = prefetch_distance; }
         const auto begin = std::chrono::steady_clock::now();
         expire_predictions(layer - 1);
         std::vector<int> ranked(experts);
@@ -1758,13 +2000,19 @@ public:
                 const float boundary = values[ranked[7]];
                 ranked.resize(8);
                 ranked.erase(std::remove_if(ranked.begin(), ranked.end(), [&](int id) { return values[id] - boundary < b_margin; }), ranked.end());
+                if (cpu_ssd_aware && !prefill && cpu_ssd_admission_ratio > 0 &&
+                        ssd_decode_over_deadline() && ranked.size() > 1 &&
+                        values[ranked[1]] - boundary < cpu_ssd_admission_ratio * (values[ranked[0]] - boundary)) {
+                    ranked.resize(1);
+                    ++ssd_admission_skipped;
+                }
             }
         }
         const uint64_t predict_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - begin).count();
         if (prefill) { pf_prefill_predict_us += predict_us; } else { pf_predict_us += predict_us; }
-        submit_predictions((layer + prefetch_distance) % 48,
-                moe_prefetch_decode_step + (layer + prefetch_distance >= 48), ranked, backend,
+        submit_predictions((layer + distance) % 48,
+                moe_prefetch_decode_step + (layer + distance >= 48), ranked, backend,
                 prefill ? prefill_prefetch_count : prefetch_count,
                 prefill ? prefill_prefetch_slots : (prefetch_mode == "cpu" ? cpu_decode_prefetch_slots : 4), prefill);
     }
@@ -1772,10 +2020,13 @@ public:
     bool wait_ready(const std::shared_ptr<entry> & item) {
         const auto begin = std::chrono::steady_clock::now();
         const bool ok = item->ready.get();
+        const uint64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - begin).count();
         if (moe_prefetch_decode_step >= 0) {
-            pf_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count();
+            pf_wait_us += elapsed_us;
+            cpu_decode_interval_wait_us += elapsed_us;
         } else {
-            pf_prefill_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count();
+            pf_prefill_wait_us += elapsed_us;
         }
         return ok;
     }
@@ -1869,24 +2120,48 @@ private:
     moe_history::path cpu_previous_route = moe_history::path(48);
     std::vector<double> cpu_transition, cpu_transition_total;
     struct cpu_prediction {
-        int layer;
+        int layer, target_layer, distance;
         int64_t step, tokens;
+        bool use_draft;
         std::vector<float> hidden, values;
         std::shared_future<bool> done;
+    };
+    struct cpu_draft_layer {
+        std::vector<float> mean, inv_std, w1, b1, w2, b2;
     };
     bool cpu_async = true;
     bool cpu_prefill_early_poll = false;
     bool cpu_cyclic_cache = false, io_prefill = false;
-    int cpu_prefill_io_workers = 1;
+    bool cpu_ssd_aware = false, cpu_ssd_retain = true, cpu_ssd_reuse = false;
+    int cpu_prefill_io_workers = 1, cpu_decode_io_workers = 1;
+    int cpu_prefill_distance = 4, cpu_decode_distance = 4;
+    int cpu_ssd_max_slots = 8;
+    int cpu_ssd_reuse_decay_steps = 4;
+    double cpu_ssd_deadline_scale = 1.0;
+    double cpu_ssd_admission_ratio = 0;
     int cpu_handoff_layers = 0;
     uint64_t cpu_early_issued = 0, handoff_pinned = 0, handoff_hits = 0, handoff_unused = 0;
     uint64_t cyclic_evictions = 0;
     size_t handoff_remaining = 0;
     std::unordered_map<int, std::vector<float>> cpu_routers;
+    std::vector<cpu_draft_layer> cpu_draft_layers;
     std::deque<std::shared_ptr<cpu_prediction>> cpu_pending;
     size_t cpu_router_bytes = 0;
+    size_t cpu_draft_bytes = 0;
+    int cpu_draft_width = 0, cpu_draft_rank = 0;
+    std::atomic<uint64_t> cpu_draft_jobs{0};
     uint64_t cpu_router_load_us = 0, cpu_snapshot_us = 0, cpu_jobs = 0, cpu_expired = 0;
     std::atomic<uint64_t> cpu_compute_us{0};
+    std::chrono::steady_clock::time_point cpu_decode_layer_begin;
+    uint64_t cpu_decode_layer_ewma_us = 0, cpu_decode_interval_wait_us = 0;
+    std::atomic<uint64_t> ssd_decode_reads{0}, ssd_decode_service_ewma_us{0};
+    uint64_t ssd_slot_decisions = 0, ssd_slot_sum = 0, ssd_slot_expanded = 0, ssd_demand_pressure = 0;
+    uint64_t ssd_retained = 0, ssd_retained_hits = 0, ssd_retained_evictions = 0, ssd_cancelled = 0;
+    uint64_t ssd_lfu_evictions = 0;
+    uint64_t ssd_admission_skipped = 0;
+    int64_t ssd_reuse_decay_step = -1;
+    size_t ssd_queue_peak = 0;
+    uint64_t ssd_queue_bytes_peak = 0;
     std::unique_ptr<ggml_ssd_worker_pool> cpu_predict_workers;
     uint64_t pf_demand = 0, pf_miss = 0, pf_natural = 0, pf_issued = 0, pf_ready = 0, pf_late = 0;
     uint64_t pf_unused = 0, pf_skipped = 0, pf_bytes = 0, pf_predict_us = 0, pf_wait_us = 0, pf_reclaim_us = 0;

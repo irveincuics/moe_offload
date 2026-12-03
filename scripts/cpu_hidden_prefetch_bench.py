@@ -14,6 +14,7 @@ ROOT = Path('/ssd/test/prefetch-cpu-hidden-20261102')
 WORK = Path('/workspace/results/prefetch-cpu-hidden-20261102')
 BINARY = Path('/ssd/test/prefetch-phase2-20261118/build/bin/llama-moe-m0')
 INPUT = None
+DRAFT_MODEL = None
 
 
 def write(path, value):
@@ -45,11 +46,99 @@ def config(mode, name, correctness):
         result.update(prefill_prefetch_count=8, prefill_prefetch_slots=32)
     if mode == 'none':
         result.update(prefetch_count=0, prefill_prefetch_count=0, prefill_prefetch_slots=0)
+    if mode == 'draft_collect':
+        result.update(prefetch='none', prefetch_count=0, prefill_prefetch_count=0,
+                      prefill_prefetch_slots=0, capture_features=True, batch=64)
     if mode.startswith('p2_'):
         variants = {
             'p2_full': {},
             'p2_cyclic': dict(cpu_cyclic_cache=True),
+            'p2_cyclic_h0': dict(cpu_cyclic_cache=True, cpu_handoff_layers=0),
             'p2_cyclic_h48': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48),
+            'p2_d3': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48, prefetch_distance=3),
+            'p2_d5': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48, prefetch_distance=5),
+            'p2_d6': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48, prefetch_distance=6),
+            'p2_d6_s12': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48,
+                              cpu_decode_prefetch_slots=12, cpu_prefill_distance=4,
+                              cpu_decode_distance=6, cpu_ssd_max_slots=12),
+            'p2_d8_s16': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48,
+                              cpu_decode_prefetch_slots=16, cpu_prefill_distance=4,
+                              cpu_decode_distance=8, cpu_ssd_max_slots=16),
+            'p2_pd43': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48,
+                            cpu_prefill_distance=4, cpu_decode_distance=3),
+            'p2_pd43_s6': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48, cpu_decode_prefetch_slots=6,
+                               cpu_prefill_distance=4, cpu_decode_distance=3),
+            'p2_pd43_s8': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48, cpu_decode_prefetch_slots=8,
+                               cpu_prefill_distance=4, cpu_decode_distance=3),
+            'p2_pd43_c1s6': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48, prefetch_count=1,
+                                 cpu_decode_prefetch_slots=6, cpu_prefill_distance=4, cpu_decode_distance=3),
+            'p2_pd43_io2': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48,
+                                cpu_decode_prefetch_slots=6, cpu_prefill_distance=4,
+                                cpu_decode_distance=3, cpu_decode_io_workers=2),
+            'p2_pd44_s8': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48, cpu_decode_prefetch_slots=8,
+                               cpu_prefill_distance=4, cpu_decode_distance=4),
+            'p2_pd43_ssd': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48, cpu_decode_prefetch_slots=6,
+                                cpu_prefill_distance=4, cpu_decode_distance=3, cpu_ssd_aware=True,
+                                cpu_ssd_max_slots=8, cpu_ssd_deadline_scale=1.0, cpu_ssd_retain=True),
+            'p2_pd43_ssd_retain6': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48,
+                                        cpu_decode_prefetch_slots=6, cpu_prefill_distance=4,
+                                        cpu_decode_distance=3, cpu_ssd_aware=True,
+                                        cpu_ssd_max_slots=6, cpu_ssd_deadline_scale=1.0,
+                                        cpu_ssd_retain=True),
+            'p2_pd43_ssd_cancel6': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48,
+                                        cpu_decode_prefetch_slots=6, cpu_prefill_distance=4,
+                                        cpu_decode_distance=3, cpu_ssd_aware=True,
+                                        cpu_ssd_max_slots=6, cpu_ssd_deadline_scale=1.0,
+                                        cpu_ssd_retain=False),
+            'p2_pd43_ssd_lfu6': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48,
+                                     cpu_decode_prefetch_slots=6, cpu_prefill_distance=4,
+                                     cpu_decode_distance=3, cpu_ssd_aware=True,
+                                     cpu_ssd_max_slots=6, cpu_ssd_deadline_scale=1.0,
+                                     cpu_ssd_retain=False, cpu_ssd_reuse=True,
+                                     cpu_ssd_reuse_decay_steps=1),
+            'p2_pd43_ssd_lfu11': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48,
+                                      cpu_decode_prefetch_slots=6, cpu_prefill_distance=4,
+                                      cpu_decode_distance=3, cpu_ssd_aware=True,
+                                      cpu_ssd_max_slots=6, cpu_ssd_deadline_scale=1.1,
+                                      cpu_ssd_retain=False, cpu_ssd_reuse=True,
+                                      cpu_ssd_reuse_decay_steps=1),
+            'p2_pd43_ssd_admit50': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48,
+                                        cpu_decode_prefetch_slots=6, cpu_prefill_distance=4,
+                                        cpu_decode_distance=3, cpu_ssd_aware=True,
+                                        cpu_ssd_max_slots=6, cpu_ssd_deadline_scale=1.1,
+                                        cpu_ssd_retain=False, cpu_ssd_reuse_decay_steps=1,
+                                        cpu_ssd_admission_ratio=0.5),
+            'p2_pd43_ssd_admit70': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48,
+                                        cpu_decode_prefetch_slots=6, cpu_prefill_distance=4,
+                                        cpu_decode_distance=3, cpu_ssd_aware=True,
+                                        cpu_ssd_max_slots=6, cpu_ssd_deadline_scale=1.1,
+                                        cpu_ssd_retain=False, cpu_ssd_reuse_decay_steps=1,
+                                        cpu_ssd_admission_ratio=0.7),
+            'p2_pd43_ssd_lfu4': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48,
+                                     cpu_decode_prefetch_slots=6, cpu_prefill_distance=4,
+                                     cpu_decode_distance=3, cpu_ssd_aware=True,
+                                     cpu_ssd_max_slots=6, cpu_ssd_deadline_scale=1.0,
+                                     cpu_ssd_retain=False, cpu_ssd_reuse=True,
+                                     cpu_ssd_reuse_decay_steps=4),
+            'p2_pd43_ssd_noretain': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48, cpu_decode_prefetch_slots=6,
+                                         cpu_prefill_distance=4, cpu_decode_distance=3, cpu_ssd_aware=True,
+                                         cpu_ssd_max_slots=8, cpu_ssd_deadline_scale=1.0, cpu_ssd_retain=False),
+            'p2_draft_d6': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48,
+                                cpu_decode_prefetch_slots=12, cpu_prefill_distance=4,
+                                cpu_decode_distance=6, cpu_ssd_max_slots=12,
+                                cpu_draft_model=str(DRAFT_MODEL), b_margin=0.0),
+            'p2_draft_d6_g15': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48,
+                                    cpu_decode_prefetch_slots=12, cpu_prefill_distance=4,
+                                    cpu_decode_distance=6, cpu_ssd_max_slots=12,
+                                    cpu_draft_model=str(DRAFT_MODEL), b_margin=0.15),
+            'p2_draft_d6_g20': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48,
+                                    cpu_decode_prefetch_slots=12, cpu_prefill_distance=4,
+                                    cpu_decode_distance=6, cpu_ssd_max_slots=12,
+                                    cpu_draft_model=str(DRAFT_MODEL), b_margin=0.20),
+            'p2_draft_d8': dict(cpu_cyclic_cache=True, cpu_handoff_layers=48,
+                                cpu_decode_prefetch_slots=16, cpu_prefill_distance=4,
+                                cpu_decode_distance=8, cpu_ssd_max_slots=16,
+                                cpu_draft_model=str(DRAFT_MODEL), b_margin=0.0),
         }
         result.update(prefetch='cpu', batch=64, cpu_handoff_layers=32,
                       cpu_prefill_early_poll=False, cpu_prefill_io_workers=4,
@@ -111,7 +200,8 @@ def report():
         stats = {}
         for line in (ROOT/(name+'.log')).read_text().splitlines():
             prefix = line.split(':', 1)[0]
-            if prefix not in ('ssd_moe_cache', 'moe_prefetch', 'moe_prefetch_prefill', 'moe_prefetch_cpu', 'moe_prefetch_phase', 'moe_prefetch_cache'):
+            if prefix not in ('ssd_moe_cache', 'moe_prefetch', 'moe_prefetch_prefill', 'moe_prefetch_cpu',
+                              'moe_prefetch_phase', 'moe_prefetch_cache', 'moe_prefetch_ssd'):
                 continue
             target = stats.setdefault(prefix, {})
             for key, value in re.findall(r'(\w+)=([0-9.]+)', line):
@@ -151,9 +241,12 @@ def report():
                      no_zero_copy_fallback=cache['zero_copy_fallbacks'] == 0)
         cfg = data['config']
         if cfg['prefetch'] == 'cpu':
-            expected_jobs = sum((48-cfg['prefetch_distance']) *
-                ((math.ceil(r['prompt_tokens']/cfg['batch']) if cfg['prefill_prefetch_count'] else 0) +
-                 (r['generated_tokens']-1 if cfg['prefetch_count'] else 0)) for r in data['requests'])
+            prefill_distance = cfg.get('cpu_prefill_distance', cfg['prefetch_distance'])
+            decode_distance = cfg.get('cpu_decode_distance', cfg['prefetch_distance'])
+            expected_jobs = sum(
+                (48-prefill_distance) * (math.ceil(r['prompt_tokens']/cfg['batch']) if cfg['prefill_prefetch_count'] else 0) +
+                (48-decode_distance) * (r['generated_tokens']-1 if cfg['prefetch_count'] else 0)
+                for r in data['requests'])
             check['one_prediction_per_layer'] = counters['moe_prefetch_cpu']['jobs'] == expected_jobs
             check['no_pending_jobs'] = counters['moe_prefetch_cpu']['pending'] == 0
             if cfg.get('cpu_handoff_layers', 0):
@@ -162,6 +255,10 @@ def report():
                 check['handoff_released'] = phase['handoff_remaining'] == 0 and phase['handoff_pinned'] == phase['handoff_hits'] + phase['handoff_unused']
             if cfg.get('cpu_cyclic_cache', False):
                 check['cyclic_cache_active'] = counters['moe_prefetch_cache']['cyclic_evictions'] > 0
+            if cfg.get('cpu_ssd_aware', False):
+                cache_policy = counters['moe_prefetch_cache']
+                check['ssd_model_active'] = (cache_policy['ssd_reads'] > 0 and
+                        cache_policy['ssd_decisions'] > 0 and cache_policy['ssd_service_us'] > 0)
         invariants[name] = check
     pooled = {}
     for data in results.values():
@@ -202,8 +299,9 @@ if __name__ == '__main__':
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--work', type=Path, default=WORK)
     parser.add_argument('--input', type=Path)
+    parser.add_argument('--draft-model', type=Path)
     args = parser.parse_args()
-    ROOT, WORK = args.root, args.work
+    ROOT, WORK, DRAFT_MODEL = args.root, args.work, args.draft_model
     INPUT = args.input
     if args.series:
         ROOT /= args.series

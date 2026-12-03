@@ -9,7 +9,7 @@
 - 区分已验证结果、探索性结果、负结果和尚未提交的实验；
 - 给出复现实验时应使用的分支及证据位置。
 
-最后更新：**2026-11-23**。
+最后更新：**2026-12-03**。
 
 ## 当前推荐版本
 
@@ -55,6 +55,13 @@
 | `dev` | `7bc267b` | 当前最佳远程开发分支，包含有界预取、BGuF Prefill 预取和 CPU 隐藏状态预取 | 已与 `origin/dev` 同步；CPU 预取正确性和三轮探索结果已记录 | 推荐开发分支 |
 
 注意：多个 `test/*` 分支的实验代码保存在独立工作树中，分支指针仍可能停在共同基线。表中的实验结论来自冻结结果，不代表对应提交已经完整包含工作树代码。
+
+后续实验分支：
+
+| 分支 | 代码基线 | 内容与状态 |
+| --- | --- | --- |
+| `prefetch_reuse_1124` | `1ec3c9f` | 保留 Phase 2 基线指针；后续实验内容随工作区进入 DraftModel 分支 |
+| `prefetch_draftmodel_1130` | `1ec3c9f` | 本次保存 Phase 3–6、分阶段预测距离、SSD 策略实验、DraftModel 运行时、训练与精度评估脚本、两份训练数据和结果报告；仅本地提交 |
 
 ## 按日期的优化记录
 
@@ -172,6 +179,15 @@ CPU 相对无预取：TTFT 降低 6.76%、Decode TPOT 降低 9.10%、Decode 吞�
 - 4 条短请求三轮中，TTFT 降低 7.85%、Prefill 吞吐提高 8.52%、SSD 读取减少 6.28%、输出吞吐提高 4.49%；Decode TPOT 基本持平。
 - 22 条扩展回放单轮中，TTFT 降低 8.94%、Prefill 吞吐提高 9.82%、SSD 读取减少 8.60%、输出吞吐提高 7.65%。扩展数据每模式只运行一轮，尚不是服务级结论。
 - 最终最小实现的 4 条请求 FP32 logits 与无预取基线逐元素一致，零复制生效，无 payload copy 或 fallback。
+
+### 2026-11-24 至 2026-12-03：后续缓存实验与 DraftModel 归档
+
+- 分支：`prefetch_draftmodel_1130`。2026-12-03 将现有工作区内容提交归档。
+- 常规推荐配置调整为 Prefill 距离 4、Decode 距离 3、Top-2、6 个 Decode 槽位；SSD 自适应策略默认关闭，保留实验配置和负结果。
+- DraftModel 在 CPU 上运行低秩专家路由预测，实验配置使用 Decode 距离 6、12 个槽位；训练数据、训练器和精度审计脚本一并保存。训练后的二进制权重仍位于外部 `/ssd/test/prefetch-draftmodel-20261130/models/`。
+- 按已有两轮实验报告，相对距离 3，DraftModel 的 Decode P99 降低 1.96%、首 8 token 平均延迟降低 4.68%，但平均 TPOT 增加 3.09%、输出吞吐降低 1.27%；保留为尾延迟实验模式。
+- 已有报告记录 4 条正确性请求的 logits 与无预取基线一致。本次归档不重新测量 GPU 正确性或性能。
+- 详见 [DraftModel 报告](docs/cpu-prefetch-draftmodel-20261130.zh.md)及 [Phase 3](docs/cpu-prefetch-phase3-results-20261124.zh.md)、[Phase 4](docs/cpu-prefetch-phase4-results-20261124.zh.md)、[Phase 5](docs/cpu-prefetch-phase5-ssd-aware-20261125.zh.md)、[Phase 6](docs/cpu-prefetch-phase6-ssd-policy-20261126.zh.md) 报告。
 
 ## 正确性和性能口径
 

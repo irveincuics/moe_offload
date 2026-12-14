@@ -1,4 +1,13 @@
 #include "llama.h"
+#include "../../ggml/src/ggml-moe-exp1.h"
+#include "gguf.h"
+#include <thread>
+#include <numeric>
+#include <mutex>
+#include <condition_variable>
+#include <array>
+#include <fcntl.h>
+#include <unistd.h>
 #include "ggml-backend.h"
 #include <nlohmann/json.hpp>
 
@@ -63,6 +72,7 @@ static void env_flag(const char * name, bool value) {
 static void quiet_log(enum ggml_log_level level, const char * text, void *) {
     if (level == GGML_LOG_LEVEL_WARN || level == GGML_LOG_LEVEL_ERROR ||
             std::string(text).find("ssd_moe_cache: final_evals=") == 0 ||
+            std::string(text).find("moe_opt:") == 0 ||
             std::string(text).find("moe_prefetch:") == 0 ||
             std::string(text).find("moe_prefetch_cpu:") == 0 ||
             std::string(text).find("moe_prefetch_phase:") == 0 ||
@@ -153,6 +163,13 @@ static int run(const json & config) {
     setenv("GGML_MOE_CPU_DRAFT_MODEL", config.value("cpu_draft_model", "").c_str(), 1);
     setenv("GGML_MOE_B_ADAPTER", config.value("b_adapter", "").c_str(), 1);
     setenv("GGML_MOE_B_MARGIN", std::to_string(config.value("b_margin", prefetch == "cpu" ? 0.25 : 0.0)).c_str(), 1);
+    setenv("GGML_MOE_COMPRESSED_PACK",config.value("compressed_pack","").c_str(),1);
+    env_flag("GGML_MOE_CONTENTION_DEFENSE",config.value("contention_defense",false));
+    setenv("GGML_MOE_QOS_SHM",config.value("qos_shm","").c_str(),1);
+    env_flag("GGML_MOE_SLAB_POOL", config.value("slab_pool", false));
+    setenv("GGML_MOE_WC_SPEC", std::to_string(config.value("wc_spec_max", 0)).c_str(), 1);
+    env_flag("GGML_MOE_BURST_PREFETCH", config.value("burst_prefetch", false));
+    env_flag("GGML_MOE_EVICT_PROTECT", config.value("evict_protect", false));
 
     if (prefetch != "none" && prefetch[0] != 'b' && prefetch != "cpu" && prefetch != "cpu_history" && (baseline != "async" || history_bank.empty())) {
         throw std::runtime_error("history prefetch requires async and a history bank");
@@ -335,7 +352,76 @@ static int run(const json & config) {
     return 0;
 }
 
+static int pack_exp1(const char *src,const char *dst) {
+    using namespace moe_exp1;
+    auto start=std::chrono::steady_clock::now();
+    directory d{};
+    if (std::filesystem::exists(dst)) {
+        std::ifstream f(dst,std::ios::binary);
+        if(f.read((char*)&d,sizeof(d)) && valid(d,std::filesystem::file_size(dst))) return 0;
+        throw std::runtime_error("invalid existing EXP1 pack");
+    }
+    memcpy(d.magic,"MOEEXP1",8);d.layers=48;d.experts=128;d.bytes=raw;d.alignment=4096;
+    auto meta=gguf_init_from_file(src,{true,nullptr}); GGML_ASSERT(meta);
+    uint64_t base=gguf_get_data_offset(meta);
+    GGML_ASSERT(base+uint64_t(count)*raw==std::filesystem::file_size(src));
+    std::array<uint64_t,count> offsets;
+    for(unsigned i=0;i<count;++i){
+        auto name="blk."+std::to_string(i/128)+".expert."+std::to_string(i%128);
+        auto id=gguf_find_tensor(meta,name.c_str()); GGML_ASSERT(id>=0 && gguf_get_tensor_size(meta,id)==raw);
+        offsets[i]=base+gguf_get_tensor_offset(meta,id);
+    }
+    gguf_free(meta);
+    int in=open(src,O_RDONLY); GGML_ASSERT(in>=0);
+    std::filesystem::create_directories(std::filesystem::path(dst).parent_path());
+    std::string tmp=std::string(dst)+".tmp."+std::to_string(getpid());
+    std::ofstream f(tmp,std::ios::binary); f.seekp(prefix);
+    std::mutex m; std::condition_variable cv; unsigned next=0;
+    std::vector<std::thread> threads;
+    for(unsigned tid=0;tid<16;++tid)threads.emplace_back([&,tid] {
+        std::vector<uint16_t> words(raw/2),check(raw/2);
+        std::vector<uint8_t> buf(align(32+tags+raw));
+        for(unsigned i=tid;i<count;i+=16){
+            GGML_ASSERT(pread(in,words.data(),raw,offsets[i])==raw);
+            std::array<unsigned,256> freq{},order{}; std::iota(order.begin(),order.end(),0);
+            for(auto x:words)++freq[(x>>7)&255];
+            std::partial_sort(order.begin(),order.begin()+16,order.end(),[&](unsigned a,unsigned b){return freq[a]!=freq[b]?freq[a]>freq[b]:a<b;});
+            record h{{'E','X','P','1'},raw,0,blocks,{}};
+            uint8_t rank[256]; memset(rank,255,sizeof(rank));
+            for(unsigned k=0;k<16;++k){h.lut[k]=order[k];rank[order[k]]=k;}
+            auto tag=buf.data()+32,sm=tag+tags,p=sm+raw/2;
+            memset(tag,0,tags);
+            for(unsigned b=0;b<blocks;++b){
+                uint8_t exp[32],idx[32],mask=0;
+                for(unsigned k=0;k<32;++k){
+                    auto x=words[b*32+k];sm[b*32+k]=((x>>8)&128)|(x&127);
+                    exp[k]=(x>>7)&255;idx[k]=rank[exp[k]];mask|=idx[k];
+                }
+                unsigned t=mask<8?0:mask<16?1:2;tag[b/4]|=t<<(2*(b%4));
+                if(!t)for(unsigned k=0;k<32;k+=8){
+                    uint32_t v=0;for(unsigned j=0;j<8;++j)v|=uint32_t(idx[k+j])<<(3*j);
+                    memcpy(p,&v,3);p+=3;
+                }else if(t==1)for(unsigned k=0;k<32;k+=2)*p++=idx[k]|(idx[k+1]<<4);
+                else {memcpy(p,exp,32);p+=32;}
+            }
+            h.compressed=p-buf.data();memcpy(buf.data(),&h,32);
+            unsigned n=align(h.compressed);memset(p,0,n-h.compressed);
+            GGML_ASSERT(decode(buf.data(),h.compressed,check.data()) && !memcmp(words.data(),check.data(),raw));
+            std::unique_lock<std::mutex> lock(m);cv.wait(lock,[&]{return next==i;});
+            d.entries[i]={uint64_t(f.tellp()),n,h.compressed}; f.write((char*)buf.data(),n); GGML_ASSERT(f.good());
+            ++next;lock.unlock();cv.notify_all();
+        }
+    });
+    for(auto &t:threads)t.join();
+    close(in);f.seekp(0);f.write((char*)&d,sizeof(d));f.close(); GGML_ASSERT(f.good());
+    uint64_t bytes=std::filesystem::file_size(tmp);GGML_ASSERT(valid(d,bytes));std::filesystem::rename(tmp,dst);
+    printf("records=%u raw_bytes=%llu file_bytes=%llu elapsed_s=%.3f ratio=%.6f\n",count,
+        (unsigned long long)count*raw,(unsigned long long)bytes,std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count(),double(bytes)/(uint64_t(count)*raw));
+    return 0;
+}
+
 int main(int argc, char ** argv) {
+    if(argc==4 && std::string(argv[1])=="--pack-exp1") return pack_exp1(argv[2],argv[3]);
     if (argc != 2 || std::string(argv[1]) == "--help") {
         std::cout << "Usage: llama-moe-m0 CONFIG.json\nSee docs/ssd-moe-m0.md for the experiment driver.\n";
         return argc == 2 ? 0 : 1;

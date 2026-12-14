@@ -40,6 +40,7 @@
 #include <arm_neon.h>
 #endif
 
+#include "ggml-moe-exp1.h"
 #include "ggml-moe-trace.h"
 #include "ggml-moe-history.h"
 
@@ -53,6 +54,9 @@ void ggml_backend_moe_prefetch_final_prefill(bool final_chunk) { moe_prefetch_fi
 
 #if defined(__linux__)
 #include <errno.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <linux/ioprio.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -807,6 +811,11 @@ static bool ggml_is_view_op(enum ggml_op op) {
 #define GGML_SCHED_MAX_COPIES 4
 #endif
 
+struct alignas(64) moe_qos_state {
+    std::atomic<int32_t> demand{0}, service{2600}, phase{0};
+};
+static_assert(sizeof(moe_qos_state)==64,"shared ABI");
+
 class ggml_ssd_worker_pool {
 public:
     struct load {
@@ -815,18 +824,27 @@ public:
         uint64_t demand_bytes = 0, speculative_bytes = 0;
     };
 
-    explicit ggml_ssd_worker_pool(uint32_t n_workers) {
+    struct wc_stats {
+        uint64_t expired_cancelled = 0;
+        uint64_t edf_picks = 0;
+    };
+
+    explicit ggml_ssd_worker_pool(uint32_t n_workers, bool protect=false) : defense(protect) {
         n_workers = std::max<uint32_t>(1, n_workers);
+        total_limit = int(n_workers);
+        if(defense)n_workers=8;
         workers.reserve(n_workers);
         for (uint32_t i = 0; i < n_workers; ++i) {
             workers.emplace_back([this] {
                 for (;;) {
                     work task;
+                    bool wake_next = false;
                     {
                         std::unique_lock<std::mutex> lock(mutex);
                         condition.wait(lock, [this] {
-                            return !tasks.empty() || (!speculative.empty() && active_speculative < speculative_limit) ||
-                                (stopping && speculative.empty());
+                            return (active_demand + active_speculative < total_limit &&
+                                    (!tasks.empty() || (!speculative.empty() && active_speculative < effective_spec_limit()))) ||
+                                   (stopping && tasks.empty() && speculative.empty());
                         });
                         if (stopping && tasks.empty() && speculative.empty()) {
                             return;
@@ -835,11 +853,55 @@ public:
                             task = std::move(tasks.front()); tasks.pop_front();
                             demand_queued_bytes -= task.bytes; ++active_demand; active_demand_bytes += task.bytes;
                         } else {
-                            task = std::move(speculative.front()); speculative.pop_front();
+                            if (wc_spec_max > 0 && cur_pos_ptr != nullptr) {
+                                const int64_t now_pos = cur_pos_ptr->load(std::memory_order_relaxed);
+                                for (auto it = speculative.begin(); it != speculative.end(); ) {
+                                    if (it->target_pos <= now_pos) {
+                                        speculative_queued_bytes -= it->bytes;
+                                        if (it->cancel_fn) { it->cancel_fn(); }
+                                        it = speculative.erase(it);
+                                        ++expired_cancelled;
+                                    } else {
+                                        ++it;
+                                    }
+                                }
+                                if (speculative.empty()) {
+                                    if (draining && tasks.empty() && !active_demand && !active_speculative) {
+                                        condition.notify_all();
+                                    }
+                                    continue;
+                                }
+                                auto best = std::min_element(speculative.begin(), speculative.end(),
+                                    [](const work & a, const work & b) {
+                                        return std::tie(a.target_pos, a.rank) < std::tie(b.target_pos, b.rank);
+                                    });
+                                task = std::move(*best);
+                                speculative.erase(best);
+                                ++edf_picks;
+                            } else {
+                                task = std::move(speculative.front()); speculative.pop_front();
+                            }
                             speculative_queued_bytes -= task.bytes; ++active_speculative; active_speculative_bytes += task.bytes;
                         }
+                        if(qos)qos->demand.store(active_demand,std::memory_order_relaxed);
+                        wake_next = (active_demand + active_speculative < total_limit) &&
+                                    (!tasks.empty() || (!speculative.empty() && active_speculative < effective_spec_limit()));
                     }
+                    if (wake_next) { condition.notify_one(); }
+#if defined(__linux__)
+                    if(defense){
+                        static thread_local int current=-1;
+                        int wanted=IOPRIO_PRIO_VALUE(task.speculative?IOPRIO_CLASS_IDLE:IOPRIO_CLASS_BE,0);
+                        if(current!=wanted){
+                            int rc=syscall(SYS_ioprio_set,IOPRIO_WHO_PROCESS,0,wanted);
+                            if(rc && task.speculative)rc=syscall(SYS_ioprio_set,IOPRIO_WHO_PROCESS,0,IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE,7));
+                            if(!rc)current=wanted;else ++priority_errors;
+                        }
+                    }
+#endif
                     task.fn();
+                    bool has_runnable = false;
+                    bool notify_drain = false;
                     {
                         std::lock_guard<std::mutex> lock(mutex);
                         if (task.speculative) {
@@ -847,8 +909,16 @@ public:
                         } else {
                             --active_demand; active_demand_bytes -= task.bytes;
                         }
+                        if(qos)qos->demand.store(active_demand,std::memory_order_relaxed);
+                        has_runnable = (active_demand + active_speculative < total_limit) &&
+                                       (!tasks.empty() || (!speculative.empty() && active_speculative < effective_spec_limit()));
+                        notify_drain = draining && tasks.empty() && speculative.empty() && !active_demand && !active_speculative;
                     }
-                    condition.notify_all();
+                    if (notify_drain || wc_spec_max <= 0) {
+                        condition.notify_all();
+                    } else if (has_runnable) {
+                        condition.notify_one();
+                    }
                 }
             });
         }
@@ -865,29 +935,101 @@ public:
         }
     }
 
-    std::shared_future<bool> submit(std::function<bool()> fn, bool low_priority = false, uint64_t tag = 0,
-            uint64_t bytes = 0) {
-        auto task = std::make_shared<std::packaged_task<bool()>>(std::move(fn));
-        std::shared_future<bool> result = task->get_future().share();
+    void drain() {
+        std::unique_lock<std::mutex> lock(mutex);
+        draining = true;
+        condition.wait(lock, [this] {
+            return tasks.empty() && speculative.empty() && !active_demand && !active_speculative;
+        });
+        draining = false;
+    }
+
+    bool defense=false;
+    std::atomic<int> service{2600};
+    std::atomic<int> cur_total_limit{4};
+    std::atomic<uint64_t> expansions{0},priority_errors{0};
+    moe_qos_state *qos=nullptr;
+    void sample(int elapsed,bool prefill) {
+        if(!defense && !qos)return;
+        const int prev = service.load(std::memory_order_relaxed);
+        const int estimate = (15 * prev + elapsed) / 16;
+        service.store(estimate, std::memory_order_relaxed);
+        if(qos)qos->service.store(estimate, std::memory_order_relaxed);
+        if(!defense)return;
+        const int lim = cur_total_limit.load(std::memory_order_relaxed);
+        if(lim==4 && estimate>4200){
+            std::lock_guard<std::mutex> lock(mutex);
+            if(total_limit==4 && (prefill || tasks.size()+active_demand>=3)){
+                total_limit=8;cur_total_limit.store(8,std::memory_order_relaxed);++expansions;condition.notify_all();
+            }
+        }else if(lim==8 && estimate<3200){
+            std::lock_guard<std::mutex> lock(mutex);
+            if(total_limit==8 && tasks.empty()){
+                total_limit=4;cur_total_limit.store(4,std::memory_order_relaxed);
+            }
+        }
+    }
+
+    void configure_wc(int wc_max, std::atomic<int64_t> * pos_ptr) {
         {
             std::lock_guard<std::mutex> lock(mutex);
-            (low_priority ? speculative : tasks).push_back({[task] { (*task)(); }, tag, low_priority, bytes});
-            (low_priority ? speculative_queued_bytes : demand_queued_bytes) += bytes;
+            wc_spec_max = wc_max;
+            cur_pos_ptr = pos_ptr;
         }
-        condition.notify_one();
+        condition.notify_all();
+    }
+
+    std::shared_future<bool> submit(std::function<bool()> fn, bool low_priority = false, uint64_t tag = 0,
+            uint64_t bytes = 0, int64_t target_pos = INT64_MAX, int rank = 0,
+            std::function<void()> cancel_fn = {}) {
+        auto promise = std::make_shared<std::promise<bool>>();
+        std::shared_future<bool> result = promise->get_future().share();
+        work w;
+        w.fn = [promise, fn = std::move(fn)] {
+            try { promise->set_value(fn()); } catch (...) { promise->set_exception(std::current_exception()); }
+        };
+        w.cancel_fn = [promise, cancel_fn = std::move(cancel_fn)] {
+            if (cancel_fn) { cancel_fn(); }
+            promise->set_value(false);
+        };
+        w.tag = tag; w.speculative = low_priority; w.bytes = bytes;
+        w.target_pos = target_pos; w.rank = rank;
+        bool should_wake = true;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            (low_priority ? speculative : tasks).push_back(std::move(w));
+            (low_priority ? speculative_queued_bytes : demand_queued_bytes) += bytes;
+            if (wc_spec_max > 0) {
+                should_wake = (active_demand + active_speculative < total_limit) &&
+                              (!low_priority || active_speculative < effective_spec_limit());
+            }
+        }
+        if (should_wake) {
+            condition.notify_one();
+        }
         return result;
     }
 
-    void promote(uint64_t tag) {
-        std::lock_guard<std::mutex> lock(mutex);
-        for (auto it = speculative.begin(); it != speculative.end(); ++it) {
-            if (it->tag == tag) {
-                it->speculative = false;
-                tasks.push_front(std::move(*it)); speculative.erase(it);
-                condition.notify_all();
-                break;
+    bool promote(uint64_t tag) {
+        bool moved = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (auto it = speculative.begin(); it != speculative.end(); ++it) {
+                if (it->tag == tag) {
+                    speculative_queued_bytes -= it->bytes;
+                    demand_queued_bytes += it->bytes;
+                    it->speculative = false;
+                    tasks.push_front(std::move(*it));
+                    speculative.erase(it);
+                    moved = true;
+                    break;
+                }
             }
         }
+        if (moved) {
+            if (wc_spec_max > 0) { condition.notify_one(); } else { condition.notify_all(); }
+        }
+        return moved;
     }
 
     bool cancel(uint64_t tag) {
@@ -895,8 +1037,9 @@ public:
         for (auto it = speculative.begin(); it != speculative.end(); ++it) {
             if (it->tag == tag) {
                 speculative_queued_bytes -= it->bytes;
+                if (it->cancel_fn) { it->cancel_fn(); }
                 speculative.erase(it);
-                condition.notify_all();
+                if (wc_spec_max <= 0) { condition.notify_all(); }
                 return true;
             }
         }
@@ -919,18 +1062,43 @@ public:
                 speculative_queued_bytes + active_speculative_bytes};
     }
 
+    wc_stats current_wc_stats() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return {expired_cancelled, edf_picks};
+    }
+
 private:
+    int effective_spec_limit() const {
+        if (wc_spec_max <= 0) { return speculative_limit; }
+        if (!tasks.empty()) { return 0; }
+        const int free_workers = std::max(0, total_limit - active_demand);
+        return std::min(free_workers, std::max(speculative_limit, wc_spec_max));
+    }
+
     std::vector<std::thread>       workers;
-    struct work { std::function<void()> fn; uint64_t tag = 0; bool speculative = false; uint64_t bytes = 0; };
+    struct work {
+        std::function<void()> fn;
+        std::function<void()> cancel_fn;
+        uint64_t tag = 0;
+        bool speculative = false;
+        uint64_t bytes = 0;
+        int64_t target_pos = INT64_MAX;
+        int rank = 0;
+    };
     std::deque<work> tasks, speculative;
     uint64_t demand_queued_bytes = 0, speculative_queued_bytes = 0;
     uint64_t active_demand_bytes = 0, active_speculative_bytes = 0;
+    uint64_t expired_cancelled = 0, edf_picks = 0;
     int active_demand = 0;
     int active_speculative = 0;
     int speculative_limit = 1;
+    int total_limit = 1;
+    int wc_spec_max = 0;
+    std::atomic<int64_t> * cur_pos_ptr = nullptr;
     std::mutex                     mutex;
     std::condition_variable        condition;
     bool                           stopping = false;
+    bool                           draining = false;
 };
 
 struct ggml_ssd_source_file {
@@ -1072,6 +1240,8 @@ public:
         int64_t                  target_step = -1;
         int                      target_layer = -1;
         int                      handoff_layer = -1;
+        int64_t                  protect_until_pos = -1;
+        std::atomic<bool>        cancelled{false};
     };
 
     struct slice {
@@ -1082,7 +1252,7 @@ public:
     };
 
     ggml_ssd_expert_cache(size_t capacity, uint32_t n_workers, bool stats) :
-        capacity(capacity), stats_enabled(stats), workers(n_workers) {
+        capacity(capacity), stats_enabled(stats), workers(n_workers,getenv("GGML_MOE_CONTENTION_DEFENSE") && atoi(getenv("GGML_MOE_CONTENTION_DEFENSE"))) {
         async_demand = getenv("GGML_MOE_ASYNC_DEMAND") && atoi(getenv("GGML_MOE_ASYNC_DEMAND")) == 1;
         verify_weights = getenv("GGML_MOE_VERIFY_WEIGHTS") && atoi(getenv("GGML_MOE_VERIFY_WEIGHTS")) == 1;
         if (const char * mode = getenv("GGML_MOE_PREFETCH")) { prefetch_mode = mode; }
@@ -1167,11 +1337,39 @@ public:
         if (const char * path = getenv("GGML_MOE_ROUTE_DUMP")) {
             if (path[0]) { route_dump.open(path, std::ios::binary); }
         }
+#if defined(__linux__)
+        if(const char *path=getenv("GGML_MOE_COMPRESSED_PACK");path && *path){
+            exp_fd=open(path,O_RDONLY|O_DIRECT); GGML_ASSERT(exp_fd>=0);
+            exp_dir.reset(new moe_exp1::directory);
+            std::ifstream meta(path,std::ios::binary);meta.read((char*)exp_dir.get(),sizeof(*exp_dir));
+            struct stat st;GGML_ASSERT(meta && !fstat(exp_fd,&st) && moe_exp1::valid(*exp_dir,st.st_size));
+        }
+        if(const char *path=getenv("GGML_MOE_QOS_SHM");path && *path){
+            int fd=open(path,O_RDWR|O_CREAT,0600);GGML_ASSERT(fd>=0 && ftruncate(fd,64)==0);
+            void *ptr=mmap(nullptr,64,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);close(fd);
+            GGML_ASSERT(ptr!=MAP_FAILED);workers.qos=new(ptr) moe_qos_state;
+        }
+#endif
+        if (const char * v = getenv("GGML_MOE_SLAB_POOL")) { slab_pool_enabled = atoi(v) != 0; }
+        if (const char * v = getenv("GGML_MOE_WC_SPEC")) { wc_spec_max = atoi(v); }
+        if (const char * v = getenv("GGML_MOE_BURST_PREFETCH")) { burst_prefetch_enabled = atoi(v) != 0; }
+        if (const char * v = getenv("GGML_MOE_EVICT_PROTECT")) { evict_protect_enabled = atoi(v) != 0; }
+        if (wc_spec_max > 0) {
+            workers.configure_wc(wc_spec_max, &cur_pos);
+        }
         GGML_LOG_INFO("ssd_moe_cache: capacity = %.2f MiB, workers = %u\n", capacity/1024.0/1024.0, n_workers);
     }
 
     ~ggml_ssd_expert_cache() {
         cpu_predict_workers.reset();
+        workers.drain();
+#if defined(__linux__)
+        if(exp_fd>=0)close(exp_fd);
+        if(workers.qos){workers.qos->service.store(2600);workers.qos->phase.store(0);munmap(workers.qos,64);workers.qos=nullptr;}
+#endif
+        GGML_LOG_INFO("moe_opt: comp_reads=%" PRIu64 " decomp_ms=%.3f disk_bytes=%" PRIu64 " logical_bytes=%" PRIu64 " expansions=%" PRIu64 " ioprio_errors=%" PRIu64 "\n",
+            comp_reads.load(),decomp_us.load()/1000.,n_disk_bytes.load(),n_logical_bytes.load(),workers.expansions.load(),workers.priority_errors.load());
+        if (has_cancelled.load(std::memory_order_acquire)) { reap_cancelled(); }
         for (const auto & value : entries) {
             value.second->ready.wait();
             if (value.second->prefetched && !value.second->demanded) {
@@ -1182,6 +1380,14 @@ public:
                     value.second->data.charged, "cache_destroy");
         }
         if (stats_enabled) {
+            const auto wc = workers.current_wc_stats();
+            GGML_LOG_INFO("moe_opt: slab=%d slab_allocs=%" PRIu64 " slab_reuses=%" PRIu64 " lazy_syncs=%" PRIu64
+                    " wc_spec=%d wc_expired=%" PRIu64 " wc_reclaimed=%" PRIu64 " wc_edf=%" PRIu64
+                    " burst=%d burst3=%" PRIu64 " burst4=%" PRIu64 " evict_protect=%d protect_marks=%" PRIu64 " protect_saved=%" PRIu64 "\n",
+                    slab_pool_enabled, slab_allocs, slab_reuses, lazy_syncs,
+                    wc_spec_max, wc.expired_cancelled, wc_reclaimed, wc.edf_picks,
+                    burst_prefetch_enabled, burst_layers_3, burst_layers_4,
+                    evict_protect_enabled, evict_protected_marks, evict_protected_saved);
             if (prefetch_mode == "cpu") {
                 GGML_LOG_INFO("moe_prefetch_cpu: async=%d jobs=%" PRIu64 " expired=%" PRIu64
                         " pending=%zu router_bytes=%zu router_load_us=%" PRIu64 " snapshot_us=%" PRIu64
@@ -1247,12 +1453,20 @@ public:
         return it != sources_by_name.end() && it->second.record_size != 0;
     }
 
+    void clear_copy_backend(ggml_backend_t b) {
+        if (!b || !slab_pool_enabled) { return; }
+        for (auto & kv : entries) {
+            if (kv.second->copy_backend == b) { kv.second->copy_backend = nullptr; }
+        }
+    }
+
     std::vector<slice> acquire(
             const ggml_tensor * tensor,
             const std::vector<int32_t> & expert_ids,
             int64_t n_expert,
             size_t expert_size,
-            ggml_backend_t backend, bool speculative = false) {
+            ggml_backend_t backend, bool speculative = false,
+            int64_t target_pos = INT64_MAX, int rank = 0) {
         source tensor_source;
         const auto source_it = sources.find(tensor);
         if (source_it != sources.end()) {
@@ -1274,6 +1488,8 @@ public:
         const bool packed = tensor_source.record_size != 0;
         int layer = -1;
         sscanf(tensor->name, "blk.%d.", &layer);
+        if (has_cancelled.load(std::memory_order_acquire)) { reap_cancelled(); }
+        if(!speculative && workers.qos) workers.qos->phase.store(moe_prefetch_decode_step<0?1:2,std::memory_order_relaxed);
         if (!speculative && packed && prefetch_mode == "cpu" && io_prefill != (moe_prefetch_decode_step < 0)) {
             io_prefill = moe_prefetch_decode_step < 0;
             workers.set_speculative_limit(io_prefill ? cpu_prefill_io_workers : cpu_decode_io_workers);
@@ -1335,6 +1551,11 @@ public:
                     if (track_prefill) { ++pf_prefill_miss; } else { ++pf_miss; }
                     continue;
                 }
+                if (it->second->cancelled.load(std::memory_order_acquire)) {
+                    reclaim_cancelled_entry(it);
+                    if (track_prefill) { ++pf_prefill_miss; } else { ++pf_miss; }
+                    continue;
+                }
                 auto & item = *it->second;
                 item.reuse_score = std::min<uint16_t>(255, item.reuse_score + 1);
                 if (item.ssd_retained) {
@@ -1343,10 +1564,18 @@ public:
                 }
                 if (item.prefetched && !item.demanded) {
                     const bool ready = item.ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+                    if (!ready) {
+                        workers.promote(item.slot);
+                        if (item.cancelled.load(std::memory_order_acquire)) {
+                            reclaim_cancelled_entry(it);
+                            if (track_prefill) { ++pf_prefill_miss; } else { ++pf_miss; }
+                            continue;
+                        }
+                    }
                     if (track_prefill) {
-                        if (ready) { ++pf_prefill_ready; } else { ++pf_prefill_late; workers.promote(item.slot); }
+                        if (ready) { ++pf_prefill_ready; } else { ++pf_prefill_late; }
                     } else {
-                        if (ready) { ++pf_ready; } else { ++pf_late; workers.promote(item.slot); }
+                        if (ready) { ++pf_ready; } else { ++pf_late; }
                     }
                     speculative_bytes -= item.data.charged;
                     item.demanded = true;
@@ -1354,7 +1583,9 @@ public:
                     if (track_prefill) { ++pf_prefill_natural; } else { ++pf_natural; }
                 }
             }
+            cur_pos.store(moe_prefetch_decode_step * 48 + layer, std::memory_order_relaxed);
         }
+        if (has_cancelled.load(std::memory_order_acquire)) { reap_cancelled(); }
         if (packed && (tensor_source.slice_offset > tensor_source.record_size ||
                 expert_size + padding > tensor_source.record_size - tensor_source.slice_offset)) {
             GGML_LOG_ERROR("ssd_moe_cache: invalid packed slice for %s\n", tensor->name);
@@ -1366,7 +1597,12 @@ public:
         for (int32_t id : expert_ids) {
             const key k = { cache_tensor, id };
             requested.insert(k);
-            if (entries.find(k) == entries.end()) {
+            auto found = entries.find(k);
+            if (found != entries.end() && found->second->cancelled.load(std::memory_order_acquire)) {
+                reclaim_cancelled_entry(found);
+                found = entries.end();
+            }
+            if (found == entries.end()) {
                 const size_t bytes = (packed ? tensor_source.record_size : expert_size + (id < n_expert - 1 ? padding : 0)) + alignment - 1;
                 if (bytes > capacity || missing_bytes > capacity - bytes) { return {}; }
                 missing_bytes += bytes;
@@ -1375,16 +1611,18 @@ public:
 
         if (missing_bytes > capacity - resident_bytes) {
             const auto reclaim_start = std::chrono::steady_clock::now();
-            if (!speculative) {
+            if (!speculative && !slab_pool_enabled) {
                 ggml_backend_synchronize(backend);
                 for (auto & item : entries) {
                     if (item.second->copy_backend == backend) { item.second->copy_backend = nullptr; }
                 }
             }
+            const int64_t now_pos = moe_prefetch_decode_step * 48 + layer;
             while (missing_bytes > capacity - resident_bytes) {
                 auto victim = entries.end();
                 for (auto it = entries.begin(); it != entries.end(); ++it) {
-                    if (it->second->handoff_layer >= 0 || requested.count(it->first) != 0 || (speculative && (it->second->copy_backend ||
+                    if (it->second->cancelled.load(std::memory_order_relaxed) ||
+                            it->second->handoff_layer >= 0 || requested.count(it->first) != 0 || (speculative && (it->second->copy_backend ||
                             (it->second->prefetched && !it->second->demanded))) ||
                             it->second->ready.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
                         continue;
@@ -1393,6 +1631,16 @@ public:
                     if ((prefetch_mode == "bgp" || prefetch_mode == "bgu" || prefetch_mode == "bguf" || prefetch_mode == "cpu" || prefetch_mode == "cpu_history") && item.prefetched && !item.demanded &&
                             (item.target_step > moe_prefetch_decode_step ||
                              (item.target_step == moe_prefetch_decode_step && item.target_layer >= layer))) {
+                        continue;
+                    }
+                    const bool item_protected = evict_protect_enabled && moe_prefetch_decode_step >= 0 && item.protect_until_pos >= now_pos;
+                    const bool victim_protected = evict_protect_enabled && moe_prefetch_decode_step >= 0 &&
+                            victim != entries.end() && victim->second->protect_until_pos >= now_pos;
+                    if (victim != entries.end() && item_protected != victim_protected) {
+                        if (!item_protected && victim_protected) {
+                            victim = it;
+                            ++evict_protected_saved;
+                        }
                         continue;
                     }
                     const int next_distance = item.layer >= 0 ? (item.layer - layer + 48) % 48 : 0;
@@ -1425,7 +1673,12 @@ public:
                 }
                 // A source can have been copied by another backend in an earlier split.
                 if (victim->second->copy_backend) {
-                    ggml_backend_synchronize(victim->second->copy_backend);
+                    ggml_backend_t b = victim->second->copy_backend;
+                    ggml_backend_synchronize(b);
+                    if (slab_pool_enabled) {
+                        clear_copy_backend(b);
+                        ++lazy_syncs;
+                    }
                 }
                 moe_trace.emit("evict", ggml_get_name(victim->first.tensor), victim->first.expert,
                         victim->second->slot, victim->second->data.charged);
@@ -1439,6 +1692,7 @@ public:
                 if (cpu_ssd_reuse && moe_prefetch_decode_step >= 0 && ssd_decode_over_deadline()) {
                     ++ssd_lfu_evictions;
                 }
+                recycle_buffer(victim->second->data);
                 entries.erase(victim);
                 n_evictions++;
             }
@@ -1451,20 +1705,34 @@ public:
         for (int32_t id : expert_ids) {
             const key k = { cache_tensor, id };
             auto it = entries.find(k);
+            if (it != entries.end() && it->second->cancelled.load(std::memory_order_acquire)) {
+                reclaim_cancelled_entry(it);
+                it = entries.end();
+            }
             if (it != entries.end()) {
                 if (speculative) { return {}; }
-                n_hits++;
-                moe_trace.emit("hit_or_join", ggml_get_name(cache_tensor), id, it->second->slot);
-                it->second->last_use = ++clock;
-                result.push_back({it->second, source.slice_offset, expert_size + (id < n_expert - 1 ? padding : 0)});
-                continue;
+                if (!it->second->demanded && it->second->prefetched &&
+                        it->second->ready.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                    workers.promote(it->second->slot);
+                    if (it->second->cancelled.load(std::memory_order_acquire)) {
+                        reclaim_cancelled_entry(it);
+                        it = entries.end();
+                    }
+                }
+                if (it != entries.end()) {
+                    n_hits++;
+                    moe_trace.emit("hit_or_join", ggml_get_name(cache_tensor), id, it->second->slot);
+                    it->second->last_use = ++clock;
+                    result.push_back({it->second, source.slice_offset, expert_size + (id < n_expert - 1 ? padding : 0)});
+                    continue;
+                }
             }
 
             n_misses++;
             const size_t slice_size = expert_size + (id < n_expert - 1 ? padding : 0);
             const size_t read_size = packed ? source.record_size : slice_size;
             auto item = std::make_shared<entry>();
-            item->data.resize(read_size, alignment);
+            alloc_buffer(item->data, read_size, alignment, packed);
             item->last_use = speculative ? 0 : ++clock;
             item->reuse_score = speculative ? 0 : 1;
             item->prefetched = speculative;
@@ -1484,6 +1752,7 @@ public:
             // Avoid a future/entry cycle while keeping a running task's data alive.
             std::weak_ptr<entry> weak_item = item;
             const bool read_prefill = moe_prefetch_decode_step < 0;
+            const uint64_t item_slot = item->slot;
             item->ready = workers.submit([this, weak_item, source, fallback, id, expert_size, read_size, packed, read_prefill] {
                 const auto target = weak_item.lock();
                 if (!target) { return false; }
@@ -1492,8 +1761,35 @@ public:
                 uint64_t physical_bytes = 0;
                 bool direct = false;
                 uint64_t bounce_bytes = 0;
-                const bool ok = source.file->read(source.file_offset + (uint64_t) id * (packed ? source.record_size : expert_size),
-                        target->data.data(), read_size, physical_bytes, direct, bounce_bytes);
+                bool ok;
+#if defined(__linux__)
+                if(packed && exp_dir){
+                    auto idx=exp_dir->entries[target->layer*128+id];
+                    struct scratch {
+                        void *data=nullptr;
+                        ~scratch(){free(data);}
+                    };
+                    static thread_local scratch buf;
+                    if(!buf.data) GGML_ASSERT(!posix_memalign(&buf.data,4096,moe_exp1::align(32+moe_exp1::tags+moe_exp1::raw)));
+                    const auto io_start=std::chrono::steady_clock::now();
+                    ok=pread(exp_fd,buf.data,idx.aligned,idx.offset)==idx.aligned;
+                    const auto unpack=std::chrono::steady_clock::now();
+                    workers.sample(std::chrono::duration_cast<std::chrono::microseconds>(unpack-io_start).count(),read_prefill);
+                    if(ok)ok=moe_exp1::decode((uint8_t*)buf.data,idx.compressed,(uint16_t*)target->data.data());
+                    decomp_us+=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-unpack).count();
+                    if(ok){++comp_reads;direct=true;physical_bytes=idx.aligned;}
+                }else
+#endif
+                {
+                    const bool measure_io = packed && (workers.defense || workers.qos);
+                    const auto io_start = measure_io ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    ok=source.file->read(source.file_offset+(uint64_t)id*(packed?source.record_size:expert_size),
+                        target->data.data(),read_size,physical_bytes,direct,bounce_bytes);
+                    if (measure_io) {
+                        workers.sample((int)std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - io_start).count(), read_prefill);
+                    }
+                }
                 if (!ok && packed) {
                     GGML_LOG_ERROR("ssd_moe_cache: packed read failed for %s expert %d\n", source.tensor->name, id);
                     moe_trace.emit("io_error", source.tensor->name, id, target->slot, read_size, "packed_read_failed");
@@ -1523,7 +1819,17 @@ public:
                     if (!equal) { return false; }
                 }
                 return true;
-            }, speculative, item->slot, read_size);
+            }, speculative, item_slot, read_size, target_pos, rank,
+            speculative && wc_spec_max > 0 ? std::function<void()>([this, weak_item, k, item_slot] {
+                if (auto target = weak_item.lock()) {
+                    target->cancelled.store(true, std::memory_order_release);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(cancelled_mutex);
+                    cancelled_entries.emplace_back(k, item_slot);
+                    has_cancelled.store(true, std::memory_order_release);
+                }
+            }) : std::function<void()>{});
             entries.emplace(k, item);
             result.push_back({std::move(item), source.slice_offset, slice_size});
         }
@@ -1673,18 +1979,27 @@ public:
     }
 
     void expire_predictions(int layer) {
+        if (has_cancelled.load(std::memory_order_acquire)) { reap_cancelled(); }
         for (auto it = entries.begin(); it != entries.end();) {
             auto & item = *it->second;
+            if (item.cancelled.load(std::memory_order_acquire)) {
+                auto next = std::next(it);
+                reclaim_cancelled_entry(it);
+                it = next;
+                continue;
+            }
             const bool expired = item.target_step < moe_prefetch_decode_step ||
                     (item.target_step == moe_prefetch_decode_step && item.target_layer <= layer);
             if (item.prefetched && !item.demanded && !item.copy_backend && expired &&
                     cpu_ssd_aware && ssd_decode_over_deadline() &&
                     item.ready.wait_for(std::chrono::seconds(0)) != std::future_status::ready &&
                     workers.cancel(item.slot)) {
+                item.ready.wait();
                 resident_bytes -= item.data.charged;
                 speculative_bytes -= item.data.charged;
                 if (item.prefill_prefetched) { ++pf_prefill_unused; } else { ++pf_unused; }
                 ++ssd_cancelled;
+                recycle_buffer(item.data);
                 it = entries.erase(it);
             } else if (item.prefetched && !item.demanded && !item.copy_backend && expired &&
                     item.ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
@@ -1699,6 +2014,7 @@ public:
                 } else {
                     resident_bytes -= item.data.charged;
                     moe_trace.emit("evict", it->first.tensor->name, it->first.expert, item.slot, item.data.charged, "prediction_expired");
+                    recycle_buffer(item.data);
                     it = entries.erase(it);
                 }
             } else { ++it; }
@@ -1744,28 +2060,65 @@ public:
     }
 
     void submit_predictions(int target_layer, int64_t target_step, const std::vector<int> & ranked,
-            ggml_backend_t backend, int count = -1, int slot_limit = -1, bool prefill = false) {
+            ggml_backend_t backend, int count = -1, int slot_limit = -1, bool prefill = false,
+            const std::vector<int> & top8 = {}) {
+        if (has_cancelled.load(std::memory_order_acquire)) { reap_cancelled(); }
         const auto target = layer_sources.find(target_layer);
         if (target == layer_sources.end()) { return; }
         const auto & source = sources.at(target->second);
+        const int64_t target_pos = target_step * 48 + target_layer;
+        if (evict_protect_enabled && !prefill && !top8.empty()) {
+            for (int id : top8) {
+                auto it = entries.find({source.group, id});
+                if (it != entries.end() && !it->second->cancelled.load(std::memory_order_relaxed)) {
+                    it->second->protect_until_pos = std::max(it->second->protect_until_pos, target_pos);
+                    ++evict_protected_marks;
+                }
+            }
+        }
         const size_t charged = source.record_size + source.file->alignment - 1;
         const size_t reserve = 16 * charged;
-        const int max_count = count >= 0 ? count : prefetch_count;
+        int max_count = count >= 0 ? count : prefetch_count;
+        if (burst_prefetch_enabled && !prefill && !top8.empty() && !(workers.defense && workers.service.load(std::memory_order_relaxed)>4500)) {
+            int pred_miss = 0;
+            for (int id : top8) {
+                auto it = entries.find({source.group, id});
+                if (it == entries.end() || it->second->cancelled.load(std::memory_order_relaxed)) {
+                    ++pred_miss;
+                }
+            }
+            if (pred_miss >= 4) {
+                max_count = std::max(max_count, 4);
+                ++burst_layers_4;
+            } else if (pred_miss == 3) {
+                max_count = std::max(max_count, 3);
+                ++burst_layers_3;
+            }
+        }
         const int configured_slots = slot_limit >= 0 ? slot_limit : 4;
         const int max_slots = cpu_ssd_aware && !prefill && prefetch_mode == "cpu" ?
                 ssd_decode_slots() : configured_slots;
         const size_t mode_limit = prefetch_mode == "cpu" || prefetch_mode == "cpu_history" || prefetch_mode.compare(0, 2, "bg") == 0 ? max_slots * charged : 128 * 1024 * 1024;
         const size_t limit = std::min<size_t>(mode_limit, capacity > reserve ? capacity - reserve : 0);
         int submitted = 0;
+        int rank = -1;
         for (int id : ranked) {
-            if (entries.count({source.group, id})) { continue; }
+            ++rank;
+            auto existing = entries.find({source.group, id});
+            if (existing != entries.end()) {
+                if (existing->second->cancelled.load(std::memory_order_acquire)) {
+                    reclaim_cancelled_entry(existing);
+                } else {
+                    continue;
+                }
+            }
             if (submitted >= max_count) { break; }
             if (charged > limit || speculative_bytes > limit - charged) {
                 if (prefill) { ++pf_prefill_skipped; } else { ++pf_skipped; }
                 break;
             }
             const size_t expert_size = ggml_nbytes(source.tensor) / source.tensor->ne[2];
-            const auto fetched = acquire(source.tensor, {id}, source.tensor->ne[2], expert_size, backend, true);
+            const auto fetched = acquire(source.tensor, {id}, source.tensor->ne[2], expert_size, backend, true, target_pos, rank);
             if (fetched.empty()) {
                 if (prefill) { ++pf_prefill_skipped; } else { ++pf_skipped; }
                 break;
@@ -1968,6 +2321,7 @@ public:
         const auto begin = std::chrono::steady_clock::now();
         expire_predictions(layer - 1);
         std::vector<int> ranked(experts);
+        std::vector<int> top8;
         if (prefill) {
             std::vector<int> support(experts, 0);
             std::vector<double> margin(experts, 0);
@@ -1999,6 +2353,7 @@ public:
             if (prefetch_mode.compare(0, 2, "bg") == 0 || prefetch_mode == "cpu") {
                 const float boundary = values[ranked[7]];
                 ranked.resize(8);
+                top8 = ranked;
                 ranked.erase(std::remove_if(ranked.begin(), ranked.end(), [&](int id) { return values[id] - boundary < b_margin; }), ranked.end());
                 if (cpu_ssd_aware && !prefill && cpu_ssd_admission_ratio > 0 &&
                         ssd_decode_over_deadline() && ranked.size() > 1 &&
@@ -2014,7 +2369,7 @@ public:
         submit_predictions((layer + distance) % 48,
                 moe_prefetch_decode_step + (layer + distance >= 48), ranked, backend,
                 prefill ? prefill_prefetch_count : prefetch_count,
-                prefill ? prefill_prefetch_slots : (prefetch_mode == "cpu" ? cpu_decode_prefetch_slots : 4), prefill);
+                prefill ? prefill_prefetch_slots : (prefetch_mode == "cpu" ? cpu_decode_prefetch_slots : 4), prefill, top8);
     }
 
     bool wait_ready(const std::shared_ptr<entry> & item) {
@@ -2173,6 +2528,80 @@ private:
     std::unordered_map<const ggml_tensor *, source> sources;
     std::unordered_map<std::string, source> sources_by_name;
     std::unordered_map<key, std::shared_ptr<entry>, key_hash> entries;
+
+    void alloc_buffer(aligned_buffer & dst, size_t size, size_t alignment, bool packed) {
+        if (slab_pool_enabled && packed) {
+            while (!free_pool.empty()) {
+                aligned_buffer buf = std::move(free_pool.back());
+                free_pool.pop_back();
+                if (buf.length == size && buf.charged == size + alignment - 1 &&
+                        ((uintptr_t) buf.base % alignment) == 0) {
+                    dst = std::move(buf);
+                    ++slab_reuses;
+                    return;
+                }
+            }
+            ++slab_allocs;
+        }
+        dst.resize(size, alignment);
+    }
+
+    void recycle_buffer(aligned_buffer & src) {
+        if (slab_pool_enabled && src.allocation && src.charged > 0) {
+            const size_t max_pool = capacity / src.charged + 4;
+            if (free_pool.size() < max_pool) {
+                free_pool.push_back(std::move(src));
+                return;
+            }
+        }
+        src.allocation.reset();
+        src.base = nullptr;
+        src.length = 0;
+        src.charged = 0;
+    }
+
+    void reclaim_cancelled_entry(typename std::unordered_map<key, std::shared_ptr<entry>, key_hash>::iterator it) {
+        it->second->ready.wait();
+        GGML_ASSERT(!it->second->copy_backend);
+        resident_bytes -= it->second->data.charged;
+        if (it->second->prefetched && !it->second->demanded) {
+            speculative_bytes -= it->second->data.charged;
+            if (it->second->prefill_prefetched) { ++pf_prefill_unused; } else { ++pf_unused; }
+        }
+        recycle_buffer(it->second->data);
+        entries.erase(it);
+        ++wc_reclaimed;
+    }
+
+    void reap_cancelled() {
+        std::vector<std::pair<key, uint64_t>> batch;
+        {
+            std::lock_guard<std::mutex> lock(cancelled_mutex);
+            batch.swap(cancelled_entries);
+            has_cancelled.store(false, std::memory_order_release);
+        }
+        for (const auto & item : batch) {
+            auto it = entries.find(item.first);
+            if (it == entries.end() || it->second->slot != item.second) { continue; }
+            if (it->second->demanded || it->second->copy_backend) { continue; }
+            reclaim_cancelled_entry(it);
+        }
+    }
+
+    int exp_fd=-1;
+    std::unique_ptr<moe_exp1::directory> exp_dir;
+    std::atomic<uint64_t> comp_reads{0},decomp_us{0};
+    bool slab_pool_enabled = false;
+    int wc_spec_max = 0;
+    bool burst_prefetch_enabled = false;
+    bool evict_protect_enabled = false;
+    std::vector<aligned_buffer> free_pool;
+    std::atomic<int64_t> cur_pos{INT64_MIN / 2};
+    std::atomic<bool> has_cancelled{false};
+    std::mutex cancelled_mutex;
+    std::vector<std::pair<key, uint64_t>> cancelled_entries;
+    uint64_t slab_allocs = 0, slab_reuses = 0, lazy_syncs = 0, wc_reclaimed = 0;
+    uint64_t burst_layers_3 = 0, burst_layers_4 = 0, evict_protected_marks = 0, evict_protected_saved = 0;
     std::atomic<uint64_t> n_packed_reads{0};
     std::atomic<uint64_t> n_bounce_bytes{0};
     std::atomic<uint64_t> n_hits{0};
@@ -3150,6 +3579,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         ids.resize(ggml_nbytes(ids_tensor) / sizeof(int32_t));
                         ggml_backend_tensor_get_async(ids_backend, ids_tensor, ids.data(), 0, ggml_nbytes(ids_tensor));
                         ggml_backend_synchronize(ids_backend);
+                        if (sched->ssd_cache != nullptr) {
+                            sched->ssd_cache->clear_copy_backend(ids_backend);
+                        }
 
                         // find the used experts
                         used_ids.clear();
